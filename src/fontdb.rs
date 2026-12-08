@@ -55,6 +55,9 @@ pub fn families() -> Option<Arc<Vec<Family>>> {
     FAMILIES.get().cloned()
 }
 
+/// The largest font file read outside the system folder.
+const MAX_FONT: u64 = 256 << 20;
+
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
@@ -107,7 +110,12 @@ fn english_name(face: &ttf_parser::Face, ids: &[u16]) -> Option<String> {
 
 fn scan() -> Vec<Family> {
     let mut map: HashMap<String, Family> = HashMap::new();
+    // Windows' own folder is mapped (only the system writes there); the
+    // user's and the app's folders are read, as their files may change
+    // under a mapping, which is undefined behaviour
+    let system = font_dirs().into_iter().next();
     for dir in font_dirs() {
+        let mapped = Some(&dir) == system.as_ref();
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let path = e.path();
@@ -116,12 +124,23 @@ fn scan() -> Vec<Family> {
                 continue;
             }
             let Ok(file) = std::fs::File::open(&path) else { continue };
-            // SAFETY: font files are read-only system resources; a concurrent
-            // truncation would at worst make this scan fail for that file.
-            let Ok(map_data) = (unsafe { memmap2::Mmap::map(&file) }) else { continue };
-            let n = ttf_parser::fonts_in_collection(&map_data).unwrap_or(1);
+            let data: Box<dyn std::ops::Deref<Target = [u8]>> = if mapped {
+                // SAFETY: the system font folder, written by the system only
+                let Ok(m) = (unsafe { memmap2::Mmap::map(&file) }) else { continue };
+                Box::new(m)
+            } else {
+                use std::io::Read;
+                let mut v = Vec::new();
+                if file.take(MAX_FONT + 1).read_to_end(&mut v).is_err() || v.len() as u64 > MAX_FONT {
+                    continue;
+                }
+                Box::new(v)
+            };
+            let map_data: &[u8] = &data;
+            // a collection claims its own count: at most a sane number
+            let n = ttf_parser::fonts_in_collection(map_data).unwrap_or(1).min(256);
             for index in 0..n {
-                let Ok(face) = ttf_parser::Face::parse(&map_data, index) else { continue };
+                let Ok(face) = ttf_parser::Face::parse(map_data, index) else { continue };
                 let Some(family) = pick_name(&face, &[16, 1]) else { continue };
                 let style = english_name(&face, &[17, 2]).unwrap_or_else(|| "Regular".into());
                 let fam = map.entry(family.clone()).or_insert_with(|| Family { name: family, faces: Vec::new() });
@@ -156,7 +175,7 @@ pub fn find(family: &str, style: &str) -> Option<Face> {
 pub fn load(family: &str, style: &str) -> Option<Loaded> {
     let cache = LOADED.get_or_init(Default::default);
     let key = (family.to_string(), style.to_string());
-    if let Some(v) = cache.lock().unwrap().get(&key) {
+    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return v.clone();
     }
     // Before the scan finishes we can't resolve names; don't cache the miss.
@@ -166,6 +185,6 @@ pub fn load(family: &str, style: &str) -> Option<Loaded> {
         let font = FontArc::new(ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), face.index).ok()?);
         Some(Loaded { font, bytes: Arc::new(bytes), index: face.index })
     });
-    cache.lock().unwrap().insert(key, res.clone());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, res.clone());
     res
 }

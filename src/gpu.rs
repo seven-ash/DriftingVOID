@@ -1302,7 +1302,10 @@ impl Gpu {
                 Some((t, prev)) => {
                     // the pictures of earlier frames of this stroke are done
                     // with (only the layer without it is drawn from again)
-                    self.rasters.retain(|k, _| k.id != layer.id || k.content == prev);
+                    // (not for a picture aside: the canvas's own stay)
+                    if !self.aside {
+                        self.rasters.retain(|k, _| k.id != layer.id || k.content == prev);
+                    }
                     t
                 }
                 None => self.raster_brush(&layer, rect, v),
@@ -2328,8 +2331,10 @@ impl Gpu {
         let b = layer.bounds()?.expand(1.0);
         let res = 2f32.powf((res.max(1e-3).log2() * 8.0).ceil() / 8.0);
         let res = res.min(8192.0f32.min(self.max_side as f32) / b.width().max(b.height()).max(1.0));
-        let w = (b.width() * res).ceil().max(1.0) as u32;
-        let h = (b.height() * res).ceil().max(1.0) as u32;
+        // (rounding can lift `side × res` a hair past the limit: 8192.0005 → 8193)
+        let side = 8192.min(self.max_side);
+        let w = ((b.width() * res).ceil().max(1.0) as u32).min(side);
+        let h = ((b.height() * res).ceil().max(1.0) as u32).min(side);
         let key = Key { id: layer.id, content: crate::canvas::content_key(layer), rect: [w as i32, h as i32, 0, 0], view: [2, res.to_bits(), b.min.x.to_bits(), b.min.y.to_bits()] };
         if let Some(e) = self.rasters.get_mut(&key) {
             e.1 = self.frame;
@@ -3003,7 +3008,11 @@ impl View {
     /// margin, on a 512 px grid of canvas pixels.
     fn layer_box(&self, b: Rect) -> Option<[i32; 4]> {
         let [ox, oy] = self.origin?;
-        let a = [(b.min.x * self.s).floor() as i32 - 1, (b.min.y * self.s).floor() as i32 - 1, (b.max.x * self.s).ceil() as i32 + 1, (b.max.y * self.s).ceil() as i32 + 1];
+        // kept well inside i32: at an extreme zoom the edges are far past it,
+        // and `- 1` or a width then overflowed (past the 4096 check below)
+        const FAR: f32 = (1 << 28) as f32;
+        let px = |v: f32| (v * self.s).clamp(-FAR, FAR);
+        let a = [px(b.min.x).floor() as i32 - 1, px(b.min.y).floor() as i32 - 1, px(b.max.x).ceil() as i32 + 1, px(b.max.y).ceil() as i32 + 1];
         if a[2] <= a[0] || a[3] <= a[1] {
             return None;
         }

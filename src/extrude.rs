@@ -221,22 +221,37 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
+/// Douglas–Peucker on an open run: the kept points but the last go to `out`.
+/// With a stack, not recursion: a jagged outline of thousands of points split
+/// one point at a time and ran the stack out.
 fn rdp(pts: &[Pos2], eps: f32, out: &mut Vec<Pos2>) {
-    let (a, b) = (pts[0], pts[pts.len() - 1]);
-    let (mut idx, mut dmax) = (0, 0.0);
-    for (i, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
-        let d = seg_dist(*p, a, b);
-        if d > dmax {
-            dmax = d;
-            idx = i;
+    if pts.is_empty() {
+        return;
+    }
+    let eps = eps.max(0.0);
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    let mut todo = vec![(0usize, pts.len() - 1)];
+    while let Some((s, e)) = todo.pop() {
+        if e <= s + 1 {
+            continue;
+        }
+        let (a, b) = (pts[s], pts[e]);
+        let (mut idx, mut dmax) = (s, 0.0);
+        for (i, p) in pts.iter().enumerate().take(e).skip(s + 1) {
+            let d = seg_dist(*p, a, b);
+            if d > dmax {
+                dmax = d;
+                idx = i;
+            }
+        }
+        if dmax > eps && idx > s && idx < e {
+            keep[idx] = true;
+            todo.push((s, idx));
+            todo.push((idx, e));
         }
     }
-    if dmax > eps {
-        rdp(&pts[..=idx], eps, out);
-        rdp(&pts[idx..], eps, out);
-    } else {
-        out.push(a);
-    }
+    out.extend(pts.iter().zip(&keep).take(pts.len() - 1).filter(|(_, k)| **k).map(|(p, _)| *p));
 }
 
 /// Douglas–Peucker on a closed loop (split at the point farthest from the first).

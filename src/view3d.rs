@@ -679,12 +679,16 @@ pub struct Modal {
     pub axis: Option<usize>,
     pub local: bool,
     pub typed: String,
+    /// Rotate: the pointer's last angle round the centre and the turn so far,
+    /// summed step by step (one angle against the start jumped by a full turn
+    /// where the pointer crossed the −X side; 36° at Shift's tenth).
+    turn: std::cell::Cell<(f32, f64)>,
 }
 
 impl Modal {
     pub fn new(op: Op, id: LayerId, orig: Placement, start: Pos2, proj: &Proj) -> Self {
         let center = proj.project(orig.world_affine().1).unwrap_or(start);
-        Self { op, id, orig, start, center, axis: None, local: false, typed: String::new() }
+        Self { op, id, orig, start, center, axis: None, local: false, typed: String::new(), turn: std::cell::Cell::new(((start - center).angle(), 0.0)) }
     }
 
     /// X/Y/Z: global axis → local axis → free, on repeated presses.
@@ -778,9 +782,12 @@ impl Modal {
                 let (u, mut th) = match self.typed_value() {
                     Some(v) => (self.axis_dir().unwrap_or(fwd), v.to_radians()),
                     None => {
-                        let a0 = (self.start - self.center).angle();
                         let a1 = (cur - self.center).angle();
-                        let th = ((a1 - a0) as f64) * fine;
+                        let (last, sum) = self.turn.get();
+                        let step = ((a1 - last) as f64 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                        let sum = sum + step;
+                        self.turn.set((a1, sum));
+                        let th = sum * fine;
                         match self.axis_dir() {
                             Some(u) => (u, th * if dot(u, fwd) < 0.0 { -1.0 } else { 1.0 }),
                             None => (fwd, th),

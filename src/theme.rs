@@ -95,7 +95,7 @@ static SMOOTH: AtomicU32 = AtomicU32::new(0x3f19999a); // 0.6
 /// Takes the settings' corners; true when they changed (then `apply_visuals`).
 pub fn set_corners(radius: f32, smoothing: f32) -> bool {
     let r = radius.round().clamp(RADIUS_RANGE.0, RADIUS_RANGE.1) as u32;
-    let k = smoothing.clamp(0.0, 1.0).to_bits();
+    let k = if smoothing.is_finite() { smoothing.clamp(0.0, 1.0) } else { 0.0 }.to_bits();
     let changed = CARD_R.swap(r, Ordering::Relaxed) != r;
     SMOOTH.swap(k, Ordering::Relaxed) != k || changed
 }
@@ -118,7 +118,9 @@ pub fn radius_card() -> u8 {
 pub fn corner_smoothing() -> f32 {
     static S: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     if let Some(v) = *S.get_or_init(|| std::env::var("DV_CORNER_SMOOTH").ok().and_then(|v| v.parse().ok())) {
-        return f32::clamp(v, 0.0, 1.0);
+        if v.is_finite() {
+            return f32::clamp(v, 0.0, 1.0);
+        }
     }
     f32::from_bits(SMOOTH.load(Ordering::Relaxed))
 }
@@ -442,6 +444,10 @@ pub fn draw_void(painter: &Painter, rect: Rect) {
 
 /// Dot grid spacing (canvas units) for a zoom: kept 28–112 screen points apart.
 pub fn dot_step(zoom: f32) -> f32 {
+    // a zoom of nothing (or not a number) would double the step for ever
+    if !(zoom.is_finite() && zoom > 0.0) {
+        return 32.0;
+    }
     let mut step = 32.0;
     while step * zoom < 28.0 {
         step *= 2.0;
@@ -472,13 +478,7 @@ pub fn ground_params(w: f32, h: f32, ppp: f32, zoom: f32) -> crate::gpu::Ground 
 pub fn draw_ground(painter: &Painter, rect: Rect, xf: &crate::canvas::Xf) {
     draw_void(painter, rect);
     // drifting dot grid in world space, spacing kept >= 28 screen points
-    let mut step = 32.0;
-    while step * xf.zoom < 28.0 {
-        step *= 2.0;
-    }
-    while step * xf.zoom > 112.0 && step > 8.0 {
-        step *= 0.5;
-    }
+    let step = dot_step(xf.zoom);
     let w0 = xf.s2w(rect.min);
     let w1 = xf.s2w(rect.max);
     let dot = INK_3().gamma_multiply(0.35);

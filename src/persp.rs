@@ -97,7 +97,7 @@ pub fn smallest_eigvec(mut a: M3) -> V3 {
                 continue;
             }
             let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
             let t = if theta == 0.0 { 1.0 } else { t };
             let c = 1.0 / (t * t + 1.0).sqrt();
             let s = t * c;
@@ -122,7 +122,7 @@ pub fn smallest_eigvec(mut a: M3) -> V3 {
             }
         }
     }
-    let i = (0..3).min_by(|&x, &y| a[x][x].partial_cmp(&a[y][y]).unwrap()).unwrap();
+    let i = (0..3).min_by(|&x, &y| a[x][x].total_cmp(&a[y][y])).unwrap();
     normalize([v[0][i], v[1][i], v[2][i]])
 }
 
@@ -130,7 +130,7 @@ pub fn smallest_eigvec(mut a: M3) -> V3 {
 fn solve_lin(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     for col in 0..n {
-        let piv = (col..n).max_by(|&i, &j| a[i][col].abs().partial_cmp(&a[j][col].abs()).unwrap())?;
+        let piv = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
         if a[piv][col].abs() < 1e-300 {
             return None;
         }
@@ -252,17 +252,24 @@ pub fn wall_frame(cam: &Camera, w: &Wall) -> Option<WallFrame> {
     };
     let d1 = normalize(dir(tl, tr, bl, br)?);
     let d2 = normalize(dir(tl, bl, tr, br)?);
+    // edges running the same way (a quad folded flat) span no plane
+    if norm(cross(d1, d2)) < 1e-4 {
+        return None;
+    }
     let mut n = normalize(cross(d1, d2));
     // u and v are the quad's own edge directions, so grid lines run along its edges
     let (mut u, mut v) = (d1, d2);
     if w.snap_axis {
-        let i = (0..3).max_by(|&a, &b| n[a].abs().partial_cmp(&n[b].abs()).unwrap()).unwrap();
+        let i = (0..3).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs())).unwrap();
         if n[i].abs() > 15f64.to_radians().cos() {
             let mut e = [0.0; 3];
             e[i] = n[i].signum();
             n = e;
             u = normalize(sub(d1, scale(n, dot(d1, n))));
             v = normalize(sub(d2, scale(n, dot(d2, n))));
+            if norm(cross(u, v)) < 1e-4 {
+                return None;
+            }
         }
     }
     let skew_deg = 90.0 - dot(u, v).clamp(-1.0, 1.0).acos().to_degrees();
@@ -814,6 +821,10 @@ pub fn solve(space: &Space) -> Result<Camera, String> {
 /// `solve` without the memory.
 fn solve_now(space: &Space) -> Result<Camera, String> {
     let fr = space.frame;
+    // values that are not numbers (a damaged file) reach no camera
+    if !fr.is_finite() || space.lines.iter().any(|l| !(l.a.x.is_finite() && l.a.y.is_finite() && l.b.x.is_finite() && l.b.y.is_finite())) {
+        return Err(crate::i18n::tr("카메라 계산 불가 · 선 배치 확인").into());
+    }
     if fr.width() < 4.0 || fr.height() < 4.0 {
         return Err(crate::i18n::tr("공간 영역이 너무 작음").into());
     }
@@ -911,7 +922,7 @@ fn solve_now(space: &Space) -> Result<Camera, String> {
         }
     }
     let f_assumed = logs.is_empty();
-    logs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    logs.sort_by(|a, b| a.total_cmp(b));
     let f0 = if f_assumed { f_default } else { logs[logs.len() / 2].exp() };
 
     // initial rotation: axis directions from the VPs, signs fixed so Z is up and X right
@@ -1349,8 +1360,6 @@ impl Placement {
     pub fn on_wall(space: u64, cam: &Camera, wall: &Wall, anchor: Pos2) -> Option<Self> {
         let fr = wall_frame(cam, wall)?;
         let x = fr.hit(cam, anchor)?;
-        let d = sub(x, fr.o);
-        let (u, v) = (fr.col(0), fr.col(1));
         Some(Self {
             space,
             anchor,
@@ -1362,7 +1371,10 @@ impl Placement {
             scale: 1.0,
             thick: 0.0,
             wall: Some(wall.id),
-            wall_uv: [dot(d, u), dot(d, v)],
+            // in the wall's own (possibly skewed) axes, as `sync_walls` reads
+            // them back: dot products assumed square axes, and a layer on a
+            // skewed wall jumped at the next sync
+            wall_uv: fr.uv(x),
             rest: false,
             segs: 1,
             smooth: false,
@@ -1462,7 +1474,7 @@ impl Placement {
     pub fn align_to_axes(&mut self) {
         let col = |i: usize| [self.base_r[0][i], self.base_r[1][i], self.base_r[2][i]];
         let snap = |v: V3, skip: Option<usize>| {
-            let i = (0..3).filter(|&i| Some(i) != skip).max_by(|&a, &b| v[a].abs().partial_cmp(&v[b].abs()).unwrap()).unwrap();
+            let i = (0..3).filter(|&i| Some(i) != skip).max_by(|&a, &b| v[a].abs().total_cmp(&v[b].abs())).unwrap();
             let mut e = [0.0; 3];
             e[i] = v[i].signum();
             (e, i)
@@ -1526,7 +1538,7 @@ pub fn cameras(spaces: &[Space]) -> std::collections::HashMap<u64, Camera> {
 /// (0 faint, 1 normal, 2 strong).
 pub fn depth_grid(cam: &Camera, frame: Rect) -> Vec<(V3, V3, u8)> {
     let fwd = [cam.r[2][0], cam.r[2][1], cam.r[2][2]];
-    let d = (0..3).max_by(|&a, &b| fwd[a].abs().partial_cmp(&fwd[b].abs()).unwrap()).unwrap();
+    let d = (0..3).max_by(|&a, &b| fwd[a].abs().total_cmp(&fwd[b].abs())).unwrap();
     let sd = fwd[d].signum();
     let (mut a, mut b) = ((d + 1) % 3, (d + 2) % 3);
     // a: the axis that reads as horizontal on screen
@@ -1538,7 +1550,7 @@ pub fn depth_grid(cam: &Camera, frame: Rect) -> Vec<(V3, V3, u8)> {
     let base = cam.ref_pt;
     let g = {
         let x = long / 8.0;
-        let e = 10f64.powf(x.log10().floor());
+        let e = 10f64.powf(x.max(1e-9).log10().floor());
         let m = x / e;
         (if m < 1.5 { 1.0 } else if m < 3.5 { 2.0 } else if m < 7.5 { 5.0 } else { 10.0 }) * e
     };

@@ -2819,7 +2819,8 @@ impl App {
         self.video_play(id, false);
         if let Some(v) = self.video_of(id) {
             self.video_scrub(id, v.time + d as f64 * v.info.frame_len());
-            self.mark();
+            // navigation: undo keeps it, so no history step
+            self.mark_quiet();
         }
     }
 
@@ -4125,6 +4126,7 @@ impl App {
         let mut act_play = false;
         let mut new_time: Option<f64> = None;
         let mut changed = false;
+        let mut autokey_flip = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = SPACE_SM;
             if ui.button(if playing { crate::i18n::tr("멈춤") } else { crate::i18n::tr("재생") }).glass_tip("Alt+A").clicked() {
@@ -4142,7 +4144,8 @@ impl App {
             changed |= ui.add(crate::calc::drag(&mut tl.fps).range(1.0..=240.0).speed(0.1).max_decimals(3)).changed();
             ui.label(crate::i18n::tr("길이"));
             changed |= ui.add(crate::calc::drag(&mut tl.duration).range(0.1..=36000.0).speed(0.1).suffix(" s").max_decimals(2)).changed();
-            changed |= crate::kit::switch(ui, &mut tl.autokey, crate::i18n::tr("자동 키")).glass_tip(crate::i18n::tr("선택 레이어 변경 시 자동으로 키")).changed();
+            // the auto-key switch is a setting undo keeps: no history step
+            autokey_flip |= crate::kit::switch(ui, &mut tl.autokey, crate::i18n::tr("자동 키")).glass_tip(crate::i18n::tr("선택 레이어 변경 시 자동으로 키")).changed();
             let rec_label = egui::RichText::new(crate::i18n::tr("● 녹화")).color(if self.rec_on { Color32::from_rgb(255, 90, 90) } else { theme::LABEL() });
             if crate::kit::chip(ui, self.rec_on, rec_label)
                 .glass_tip(crate::i18n::tr("재생 헤드부터 그리는 과정 기록 · 끝나면 재생 헤드가 획 끝으로"))
@@ -4787,7 +4790,7 @@ impl App {
                         let t = tl.snap(t_of(pp.x));
                         if let Some(a) = self.row_anim_mut(row) {
                             let [x, y] = a.span.unwrap_or([0.0, dur]);
-                            a.span = Some(if t - x < y - t { [t, y] } else { [x, t.max(t + 1e-3)] });
+                            a.span = Some(if t - x < y - t { [t, y] } else { [x, t.max(x + 1e-3)] });
                             changed = true;
                         }
                     }
@@ -4809,6 +4812,9 @@ impl App {
         }
         if changed {
             self.mark();
+        }
+        if autokey_flip {
+            self.mark_quiet();
         }
     }
 
@@ -5417,6 +5423,11 @@ impl App {
                 self.modified = false;
                 // closing in order: the changes were saved or given up
                 end_recovery(self);
+                // exit skips every Drop: the video decoders (ffmpeg children)
+                // and the sound stop here, or they outlived the app
+                self.playing.clear();
+                self.warm.clear();
+                self.audio_out = None;
                 std::process::exit(0);
             }
         }
@@ -5897,7 +5908,7 @@ impl App {
                 let mut sorted = items.clone();
                 sorted.sort_by(|a, b| {
                     let (ka, kb) = if horiz { (a.1.center().x, b.1.center().x) } else { (a.1.center().y, b.1.center().y) };
-                    ka.partial_cmp(&kb).unwrap()
+                    ka.total_cmp(&kb)
                 });
                 let (first, last) = (sorted[0].1.center(), sorted[sorted.len() - 1].1.center());
                 let n = (sorted.len() - 1) as f32;
@@ -7413,7 +7424,8 @@ impl App {
             if let Some(LayerKind::Raster(r)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
                 if !r.strokes.is_empty() {
                     r.bake();
-                    self.changed = true;
+                    // the strokes became pixels: a change to save too
+                    self.mark();
                 }
             }
         }
@@ -8272,11 +8284,25 @@ impl App {
         if typing {
             self.space_held = false;
         }
+        let mut blurred = false;
         for e in &events {
             match e {
                 egui::Event::Key { key: Key::Space, pressed, repeat: false, .. } if !typing => self.space_held = *pressed,
-                egui::Event::WindowFocused(false) => self.space_held = false,
+                egui::Event::WindowFocused(false) => {
+                    self.space_held = false;
+                    blurred = true;
+                }
                 _ => {}
+            }
+        }
+        // the window lost focus (Alt+Tab) mid-drag: the release never comes.
+        // The drag ends where it is (a stroke is kept), and fingers on the
+        // screen are forgotten, or the mouse stayed ignored
+        if blurred {
+            self.touches.clear();
+            if self.drag.is_some() {
+                let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(self.last_screen);
+                self.pointer_up(at, mods);
             }
         }
         let space = self.space_held;
@@ -8356,7 +8382,13 @@ impl App {
                         self.log_input(format!("touch end {:?}", id.0));
                         self.touches.remove(id);
                         if self.source == Source::Touch(*id) && self.drag.is_some() {
-                            self.pointer_up(*pos, mods);
+                            // cancelled (the system took the touch for a palm):
+                            // not a stroke to keep
+                            if *phase == TouchPhase::Cancel {
+                                self.cancel_drag();
+                            } else {
+                                self.pointer_up(*pos, mods);
+                            }
                         }
                     }
                 },
@@ -8431,7 +8463,9 @@ impl App {
                             PointerButton::Primary => self.pointer_down(*pos, 1.0, *modifiers, space),
                             _ => {}
                         }
-                    } else if !*pressed && self.source == Source::Mouse && self.drag.is_some() {
+                    } else if !*pressed && self.source == Source::Mouse && self.drag.is_some() && *button != PointerButton::Secondary {
+                        // (the right button does not start a drag here, so its
+                        // release does not end one)
                         self.pointer_up(*pos, *modifiers);
                     }
                 }
@@ -9572,11 +9606,10 @@ impl App {
                         let mut t = v.time as f32;
                         let sr = ui.add(crate::dial::Dial::new(&mut t, 0.0..=v.info.duration.max(0.01) as f32).text(crate::i18n::tr("재생 위치")).suffix(" s"));
                         let t = t as f64;
+                        // where the preview stands is navigation (undo keeps it):
+                        // no history step (`VidAct::Seek`)
                         if sr.changed() {
                             vid_act = Some(VidAct::Seek(t));
-                        }
-                        if sr.drag_stopped() {
-                            changed = true;
                         }
                         crate::kit::row(ui, crate::i18n::tr("속도"), |ui| {
                             if crate::kit::segmented(ui, &mut v.speed, &[(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×"), (2.0, "2×"), (4.0, "4×")]).changed() {
@@ -9814,8 +9847,12 @@ impl App {
                 LayerKind::Raster(r) => {
                     ui.label(crate::i18n::trf("타일 {}개", &[format!("{}", r.tiles.len())]));
                     if crate::kit::button(ui, crate::i18n::tr("모두 지우기")).clicked() {
+                        // everything, as Delete empties it (`clear_layer`): the
+                        // recording too, or a replay brought the pixels back
                         r.tiles.clear();
                         r.strokes.clear();
+                        r.recs.clear();
+                        r.rec_base = None;
                         changed = true;
                     }
                     if !is_mask && blend_row(ui, "raster_blend", &mut r.blend, mxs.blend) {
@@ -9997,6 +10034,7 @@ impl App {
                 } else {
                     self.video_scrub(id, t);
                 }
+                self.mark_quiet();
             }
             Some(VidAct::Restart) => {
                 if is_playing {
@@ -10994,14 +11032,20 @@ impl App {
                 None
             }
         };
+        // only a layer's colour is a change to the document (the tools' own
+        // colours and the export background are not)
         if let Some((id, f)) = force {
+            let mut any = false;
             for lid in ids(self, id) {
                 if let Some(l) = self.doc.get_mut(lid) {
                     f.apply(l);
+                    any = true;
                 }
             }
+            if any {
+                self.mark();
+            }
         }
-        self.mark();
     }
 
     fn palette_ui(&mut self, ctx: &egui::Context) {

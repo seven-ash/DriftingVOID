@@ -171,8 +171,10 @@ impl RasterLayer {
 
     pub fn alpha_at_world(&self, p: Pos2) -> u8 {
         let l = p - self.offset;
-        if self.strokes.iter().any(|s| s.hit(l)) {
-            return 255;
+        // the topmost stroke there decides: an eraser leaves nothing (of the
+        // strokes under it and of the pixels)
+        if let Some(s) = self.strokes.iter().rev().find(|s| s.hit(l)) {
+            return if s.p.erase { 0 } else { 255 };
         }
         self.pixel(l.x.floor() as i32, l.y.floor() as i32)[3]
     }
@@ -355,7 +357,7 @@ impl RasterLayer {
                         xs.push(a.x + (yc - a.y) / (c.y - a.y) * (c.x - a.x));
                     }
                 }
-                xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                xs.sort_by(|a, b| a.total_cmp(b));
                 for pair in xs.chunks_exact(2) {
                     let xa = (pair[0] - 0.5).ceil() as i32;
                     let xb = (pair[1] - 0.5).floor() as i32;

@@ -52,7 +52,8 @@ fn works(exe: &Path) -> bool {
 }
 
 /// ffmpeg and ffprobe, looked for once: %APPDATA%\DriftingVOID\ffmpeg(\bin), next to
-/// the exe or in its ffmpeg\bin (where the beta's setup puts it), then PATH.
+/// the exe or in its ffmpeg\bin (where the beta's setup puts it), then the
+/// absolute folders of PATH.
 pub fn tools() -> Option<&'static Tools> {
     static T: OnceLock<Option<Tools>> = OnceLock::new();
     T.get_or_init(|| {
@@ -66,14 +67,20 @@ pub fn tools() -> Option<&'static Tools> {
             dirs.push(d.join("ffmpeg").join("bin"));
             dirs.push(d);
         }
+        // then PATH, folder by folder and by full path: a bare name can be
+        // found in the current folder (a download folder a project was
+        // opened from) before PATH. Relative entries are skipped for the same
+        // reason.
+        if let Some(path) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()));
+        }
         for d in dirs {
             let (f, p) = (d.join("ffmpeg.exe"), d.join("ffprobe.exe"));
-            if f.exists() && p.exists() && works(&f) {
+            if f.is_file() && p.is_file() && works(&f) {
                 return Some(Tools { ffmpeg: f, ffprobe: p });
             }
         }
-        let (f, p) = (PathBuf::from("ffmpeg"), PathBuf::from("ffprobe"));
-        (works(&f) && works(&p)).then_some(Tools { ffmpeg: f, ffprobe: p })
+        None
     })
     .as_ref()
 }

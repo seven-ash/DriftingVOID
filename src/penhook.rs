@@ -65,9 +65,22 @@ unsafe extern "system" fn proc_(
     _data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::Input::Pointer::*;
-    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if (WM_POINTERUPDATE..=WM_POINTERLEAVE).contains(&msg) {
+    // the pen left, or another window took it: no button or tip is held any
+    // more, whatever the last update said (a failed query left them set)
+    if msg == WM_POINTERLEAVE || msg == WM_POINTERCAPTURECHANGED {
+        PEN_FLAGS.store(0, Ordering::Relaxed);
+        POINTER_FLAGS.store(0, Ordering::Relaxed);
+    }
+    // the window is going: the subclass goes with it
+    if msg == WM_NCDESTROY {
+        // SAFETY: removing our own subclass from the window it was set on
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(proc_), 0x5D0D);
+        }
+    }
+    if (WM_POINTERUPDATE..WM_POINTERLEAVE).contains(&msg) {
         let id = (wparam & 0xFFFF) as u32;
         let mut ty: POINTER_INPUT_TYPE = 0;
         // SAFETY: plain Win32 queries on the pointer id from this message.

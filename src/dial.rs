@@ -307,7 +307,10 @@ impl Widget for Dial<'_> {
         }
         let Dial { value, range, step, text, suffix, default, integer, key, nav, mixed, .. } = self;
         let locked = crate::kit::locked();
-        let (lo, hi) = (*range.start(), *range.end());
+        let (lo, hi) = sane_range(*range.start(), *range.end());
+        if !value.is_finite() {
+            *value = default.filter(|d| d.is_finite()).unwrap_or(lo).clamp(lo, hi);
+        }
         let span = (hi - lo).max(1e-6);
         // value per tick; the ring moves TICK_PX per step so ticks track the pointer.
         // An automatic step is refined (1-2-5 down) until the default lands on a
@@ -324,6 +327,8 @@ impl Widget for Dial<'_> {
             }
             if integer { st.max(1.0) } else { st }
         });
+        // a step of nothing (or not a number) would lay ticks for ever
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { span / TICKS_PER_RANGE };
         // ticks count from 0 so majors fall on round values; only when the default
         // is off that grid do they count from the default instead
         let anchor = match default {
@@ -505,7 +510,10 @@ pub fn dial_u8(ui: &mut Ui, v: &mut u8, range: RangeInclusive<u8>, text: &str) -
 fn vertical_ui(d: Dial<'_>, ui: &mut Ui) -> Response {
     let Dial { value, range, step, text, suffix, default, integer, height, .. } = d;
     let locked = crate::kit::locked();
-    let (lo, hi) = (*range.start(), *range.end());
+    let (lo, hi) = sane_range(*range.start(), *range.end());
+    if !value.is_finite() {
+        *value = default.filter(|d| d.is_finite()).unwrap_or(lo).clamp(lo, hi);
+    }
     let span = (hi - lo).max(1e-6);
     let dt = step.unwrap_or_else(|| {
         let mut st = nice_step(span / TICKS_PER_RANGE);
@@ -519,6 +527,7 @@ fn vertical_ui(d: Dial<'_>, ui: &mut Ui) -> Response {
         }
         if integer { st.max(1.0) } else { st }
     });
+    let dt = if dt.is_finite() && dt > 0.0 { dt } else { span / TICKS_PER_RANGE };
     let anchor = match default {
         Some(dv) if !on_grid(dv, dt * 5.0) => dv,
         _ => 0.0,
@@ -694,4 +703,11 @@ mod tests {
             }
         }
     }
+}
+
+/// A range to draw: ends that are numbers, low first (a swapped or broken
+/// range made `clamp` panic).
+fn sane_range(lo: f32, hi: f32) -> (f32, f32) {
+    let (lo, hi) = (if lo.is_finite() { lo } else { 0.0 }, if hi.is_finite() { hi } else { 1.0 });
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
 }
