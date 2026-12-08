@@ -347,7 +347,12 @@ fn no_window(cmd: &mut Command) -> &mut Command {
 /// 16-bit stereo WAV of the mixed voices over [t0, t1).
 fn write_wav(path: &Path, voices: &[crate::audio::Voice], t0: f64, t1: f64) -> std::io::Result<()> {
     let rate = 48_000u32;
-    let n = ((t1 - t0) * rate as f64).round() as u32;
+    // a WAV's sizes are 32-bit: about 6 hours at 48 kHz stereo
+    let n = ((t1 - t0).max(0.0) * rate as f64).round();
+    if !(n <= ((u32::MAX - 36) / 4) as f64) {
+        return Err(std::io::Error::other("the sound is too long for a WAV"));
+    }
+    let n = n as u32;
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
     let data_len = n * 4;
     f.write_all(b"RIFF")?;
@@ -402,7 +407,14 @@ fn run(job: &Job, pr: &Progress, total: u64) -> Result<String, String> {
             cmd.arg("-shortest");
         }
         cmd.arg(crate::video::file_arg(&job.out)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        child = Some(no_window(&mut cmd).spawn().map_err(|e| e.to_string())?);
+        child = Some(match no_window(&mut cmd).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                // the sound made for it goes too
+                cleanup();
+                return Err(e.to_string());
+            }
+        });
     }
     // The encoder's messages are read as they come (its last lines are kept):
     // left in the pipe they fill it, the encoder blocks writing the next one,
@@ -448,6 +460,8 @@ fn run(job: &Job, pr: &Progress, total: u64) -> Result<String, String> {
             let _ = std::fs::remove_file(&job.out);
         }
         cleanup();
+        // what the GPU kept for this export goes, as at its end
+        crate::gpu::end_job();
         Err(msg)
     };
     // Frames go to a writer thread that converts them and feeds the encoder (or

@@ -120,8 +120,9 @@ impl Session {
         std::fs::create_dir_all(dir).ok()?;
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let base = dir.join(format!("{}-{t}", std::process::id()));
-        let lk = lock(&base.with_extension("lock"));
-        Some(Self { base, _lock: lk, busy: Default::default(), epoch: Default::default(), has: false })
+        // without its lock another instance would take this copy for a crash's
+        let lk = lock(&base.with_extension("lock"))?;
+        Some(Self { base, _lock: Some(lk), busy: Default::default(), epoch: Default::default(), has: false })
     }
 
     fn file(&self, ext: &str) -> PathBuf {
@@ -131,6 +132,15 @@ impl Session {
     /// A save is still being written.
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    /// Waits (up to 10 s) for a save under way to end: moving or removing
+    /// the copy under it raced with what the save then wrote or removed.
+    fn settle(&self) {
+        let t0 = std::time::Instant::now();
+        while self.busy.load(Ordering::Acquire) && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// Writes `doc` as this session's copy, on a thread. False when one is
@@ -146,7 +156,11 @@ impl Session {
         std::thread::spawn(move || {
             let ok = crate::io::save_project(&doc, &void).is_ok();
             if ok {
-                let _ = std::fs::write(&json, serde_json::to_vec(&Meta { path: origin }).unwrap_or_default());
+                // whole or not at all: a note cut short would hide the copy
+                let tmp = json.with_extension("json.tmp");
+                if std::fs::write(&tmp, serde_json::to_vec(&Meta { path: origin }).unwrap_or_default()).is_ok() {
+                    let _ = std::fs::rename(&tmp, &json);
+                }
             }
             // cleared meanwhile (saved, given up): nothing is left behind
             if epoch.load(Ordering::Acquire) != at {
@@ -174,6 +188,7 @@ impl Session {
     /// stays on disk under this session until the first save here replaces
     /// it, so a second crash right away loses nothing.
     pub fn adopt(&mut self, f: &Found) {
+        self.settle();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let moved = std::fs::rename(&f.file, self.file("void")).is_ok();
         let _ = std::fs::rename(f.side("json"), self.file("json"));
@@ -183,6 +198,7 @@ impl Session {
 
     /// The app is closing in order: the copy and the lock go.
     pub fn end(&mut self) {
+        self.settle();
         self.clear();
         self._lock = None;
         let _ = std::fs::remove_file(self.file("lock"));

@@ -1858,7 +1858,10 @@ impl Gpu {
         let target = im.scale * v.s;
         let c = crop_of(im);
         let (k, cw0, ch0, src_key) = (c.k, c.w, c.h, c.key);
-        let on_gpu = cw0 as u32 <= self.max_side && ch0 as u32 <= self.max_side;
+        // the whole source is uploaded to crop from (`prepared`): it must fit
+        // too, not only the crop
+        let (pw, ph) = im.src.px_size();
+        let on_gpu = cw0 as u32 <= self.max_side && ch0 as u32 <= self.max_side && pw <= self.max_side && ph <= self.max_side;
         let (sw, sh, factor, ts) = if on_gpu {
             (cw0, ch0, 1.0 / k, 1.0)
         } else {
@@ -1869,8 +1872,10 @@ impl Gpu {
                 let f = 2f32.powf((ts * 1.5).log2().ceil());
                 ts = if f >= 1.0 { 0.5 } else { f / 1.5 };
             }
-            let ts = ts.max(1e-4);
-            if ts < 0.5 {
+            // the CPU-made copy is uploaded: never past the GPU's side
+            let ts = ts.max(1e-4).min(self.max_side as f32 / (cw0.max(ch0) * 1.5).max(1.0));
+            let fits = cw0 as u32 <= self.max_side && ch0 as u32 <= self.max_side;
+            if ts < 0.5 || !fits {
                 let nw = ((cw0 * ts * 1.5).round()).max(1.0);
                 let nh = ((ch0 * ts * 1.5).round()).max(1.0);
                 (nw, nh, (1.0 / k) * (cw0 / nw), ts)
@@ -1955,7 +1960,8 @@ impl Gpu {
     fn placed_image(&mut self, layer: &Layer, h: &crate::persp::M3, clip: Option<Rect>, v: &View) -> Option<Option<Node>> {
         let crate::doc::LayerKind::Image(im) = &layer.kind else { return None };
         let c = crop_of(im);
-        if c.w as u32 > self.max_side || c.h as u32 > self.max_side {
+        let (pw, ph) = im.src.px_size();
+        if c.w as u32 > self.max_side || c.h as u32 > self.max_side || pw > self.max_side || ph > self.max_side {
             return None;
         }
         let tex = self.image_tex(layer.id, im, &c);

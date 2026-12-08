@@ -32,13 +32,14 @@ impl AudioData {
 
     /// Linearly interpolated stereo sample at `s` seconds (None outside).
     fn at(&self, s: f64) -> Option<(f32, f32)> {
-        if s < 0.0 {
+        if !(s >= 0.0) || !s.is_finite() {
             return None;
         }
         let f = s * self.rate as f64;
         let i = f as usize;
         let n = self.samples.len() / 2;
-        if i + 1 >= n {
+        // (`i` saturates far past the end: `i + 1` would wrap)
+        if i >= n.saturating_sub(1) {
             return None;
         }
         let u = (f - i as f64) as f32;
@@ -57,7 +58,7 @@ impl AudioData {
 pub fn decode(path: &Path, rate: u32) -> Result<AudioData, String> {
     let t = crate::video::tools().ok_or_else(crate::video::missing)?;
     let mut cmd = Command::new(&t.ffmpeg);
-    cmd.args(["-v", "error", "-nostdin", "-i"])
+    cmd.args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
         .arg(crate::video::file_arg(path.as_ref()))
         .args(["-vn", "-sn", "-ac", "2", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
         .stdin(Stdio::null())

@@ -148,7 +148,7 @@ pub fn probe(path: &Path) -> Result<VideoInfo, String> {
     let t = tools().ok_or_else(missing)?;
     let out = no_window(
         Command::new(&t.ffprobe)
-            .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
+            .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format", "-protocol_whitelist", "file"])
             .arg(file_arg(path))
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -218,6 +218,9 @@ fn decode_args_fmt(path: &Path, t: f64, size: (u32, u32), nv12: bool, hwaccel: &
     }
     a.push("-ss".into());
     a.push(format!("{:.4}", t.max(0.0)).into());
+    // files only, also for what a playlist inside names
+    a.push("-protocol_whitelist".into());
+    a.push("file".into());
     a.push("-i".into());
     a.push(file_arg(path));
     a.push("-vf".into());
@@ -282,7 +285,7 @@ fn frame_at_tries(path: &Path, t: f64, size: (u32, u32), back: u8) -> Result<ima
 fn last_frame(path: &Path, size: (u32, u32)) -> Option<image::RgbaImage> {
     let tl = tools()?;
     let mut args: Vec<std::ffi::OsString> = Vec::new();
-    for s in ["-v", "error", "-nostdin", "-hwaccel", "auto", "-sseof", "-1", "-i"] {
+    for s in ["-v", "error", "-nostdin", "-hwaccel", "auto", "-sseof", "-1", "-protocol_whitelist", "file", "-i"] {
         args.push(s.into());
     }
     args.push(file_arg(path));

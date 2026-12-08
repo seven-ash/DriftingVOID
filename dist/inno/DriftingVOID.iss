@@ -167,7 +167,9 @@ var
 begin
   Answer := '';
   DeleteFile(OutFile);
-  Result := Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\ffmpeg.ps1') + '" ' + Args + ' -Out "' + OutFile + '"',
+  { Windows' own PowerShell, by its full path: a bare name is looked for
+    in the current folder first }
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\ffmpeg.ps1') + '" ' + Args + ' -Out "' + OutFile + '"',
     '', SW_HIDE, ewWaitUntilTerminated, Code);
   if LoadStringsFromFile(OutFile, Lines) and (GetArrayLength(Lines) > 0) then
     Answer := Lines[0];

@@ -3870,7 +3870,8 @@ impl App {
     fn key_layer(&mut self, id: LayerId, kc: u16) {
         let t = self.doc.timeline.time;
         let tol = self.doc.timeline.frame_len() * 0.5;
-        if let Some(l) = self.doc.get_mut(id) {
+        // a locked layer takes no keys
+        if let Some(l) = self.doc.get_mut(id).filter(|l| !l.locked) {
             let kt = l.anim.as_ref().and_then(|a| a.keys.iter().map(|k| k.t).find(|kt| (kt - t).abs() <= tol)).unwrap_or(t);
             let mut key = crate::anim::key_of(l, kt);
             key.ch = kc;
@@ -5465,7 +5466,12 @@ impl App {
     /// `layers`, the selected layers too. Delete passes false: a photo picked
     /// together with strokes stays (DECISIONS: Delete never removes a layer).
     fn delete_picked(&mut self, layers: bool) {
-        let ids = self.selected_ids();
+        // locked layers stay (Ash, 12-09: a lock protects the layer itself)
+        let all = self.selected_ids();
+        let ids: Vec<LayerId> = all.iter().copied().filter(|&i| self.doc.get(i).is_some_and(|l| !l.locked)).collect();
+        if layers && ids.len() < all.len() {
+            self.status = crate::i18n::tr("잠긴 레이어는 지우지 않음").into();
+        }
         let sub = std::mem::take(&mut self.sub);
         let open = |doc: &Document, id: LayerId| doc.get(id).is_some_and(|l| !l.locked);
         for (id, mut idx) in sub.strokes {
@@ -10000,7 +10006,9 @@ impl App {
             Some(VidAct::Still) => self.video_still(id),
             None => {}
         }
-        for lid in self.selected_ids() {
+        // locked layers keep their place (also among the extra selection)
+        let open: Vec<LayerId> = self.selected_ids().into_iter().filter(|&i| self.doc.get(i).is_some_and(|l| !l.locked)).collect();
+        for lid in open {
             match space_req {
                 Some(Some((sid, None))) => self.put_in_space(lid, sid),
                 Some(Some((sid, Some(wid)))) => self.put_in_wall(lid, sid, wid),
@@ -10377,7 +10385,7 @@ impl App {
             } else if lock.clicked() {
                 l.locked = !l.locked;
                 changed = true;
-            } else if resp.double_clicked() && !matches!(l.kind, LayerKind::Text(_)) {
+            } else if resp.double_clicked() && !matches!(l.kind, LayerKind::Text(_)) && !l.locked {
                 self.renaming = Some(l.id);
                 self.rename_buf = l.name.clone();
                 self.rename_focus = true;
@@ -10438,8 +10446,13 @@ impl App {
                     }
                 }
                 if released {
+                    // a locked layer may change places in the list, but not
+                    // its space or wall (that moves it on the canvas)
+                    let locked = self.doc.get(did).is_some_and(|l| l.locked);
                     if let Some((sid, wid, _)) = over {
-                        drop_space = Some((did, sid, wid));
+                        if !locked {
+                            drop_space = Some((did, sid, wid));
+                        }
                     } else if let Some(from) = self.doc.index_of(did) {
                         // display slot -> layer index (list is top-first)
                         let n = self.doc.layers.len();
@@ -10452,6 +10465,7 @@ impl App {
                         self.doc.layers.insert(to, layer);
                         changed = true;
                         match (self.doc.layers[to].place.as_ref().map(|p| p.space), inside) {
+                            _ if locked => {}
                             (Some(_), None) => move_out = Some(did),
                             (Some(cur), Some((sp, w))) if cur != sp => drop_space = Some((did, sp, w)),
                             (None, Some((sp, w))) => drop_space = Some((did, sp, w)),
@@ -14517,6 +14531,20 @@ fn pos_box(v: &mut f32, mixed: bool) -> egui::DragValue<'_> {
 /// and resizes as deltas; opacity, thickness and style values as they are.
 fn spread_to(before: &Layer, after: &Layer, l: &mut Layer) {
     use crate::anim::{ch, diff_ch, key_of};
+    // an FX filter changed: each layer takes it with its own kept settings
+    // and keys (as when picked on it), not the primary's values
+    let mut same_filter = false;
+    if let (LayerKind::Fx(bf), LayerKind::Fx(af)) = (&before.kind, &after.kind) {
+        if let LayerKind::Fx(lf) = &mut l.kind {
+            if bf.filter != af.filter {
+                let old = lf.filter;
+                lf.set_filter(af.filter);
+                crate::anim::fx_keys_follow(l, old);
+            } else {
+                same_filter = lf.filter == af.filter;
+            }
+        }
+    }
     let (kb, ka) = (key_of(before, 0.0), key_of(after, 0.0));
     let c = diff_ch(&kb, &ka);
     let ratio = |i: usize| if kb.ext[i].abs() > 1e-6 { ka.ext[i] / kb.ext[i] } else { 1.0 };
@@ -14533,6 +14561,17 @@ fn spread_to(before: &Layer, after: &Layer, l: &mut Layer) {
     }
     if c & ch::OPA != 0 {
         k.opacity = ka.opacity;
+    }
+    if c & ch::VOL != 0 {
+        k.vol = ka.vol;
+    }
+    // a filter's values mean something only to the same filter
+    if same_filter {
+        for (i, bit) in ch::FX.iter().enumerate() {
+            if c & bit != 0 {
+                k.fx[i] = ka.fx[i];
+            }
+        }
     }
     if let (Some(b), Some(a), Some(p)) = (kb.place, ka.place, k.place.as_mut()) {
         if c & ch::P_POS != 0 {
@@ -14610,9 +14649,26 @@ fn copy_style(b: &LayerKind, a: &LayerKind, l: &mut LayerKind) {
             pass!(b.adjust.chroma, a.adjust.chroma, l.adjust.chroma);
             pass!(b.adjust.key_tol, a.adjust.key_tol, l.adjust.key_tol);
             pass!(b.adjust.key_soft, a.adjust.key_soft, l.adjust.key_soft);
+            if let (Some(b), Some(a), Some(l)) = (&b.video, &a.video, l.video.as_mut()) {
+                pass!(b.mute, a.mute, l.mute);
+                pass!(b.speed, a.speed, l.speed);
+                pass!(b.looping, a.looping, l.looping);
+            }
         }
         (LayerKind::Raster(b), LayerKind::Raster(a), LayerKind::Raster(l)) => {
             pass!(b.blend, a.blend, l.blend);
+        }
+        (LayerKind::Fx(b), LayerKind::Fx(a), LayerKind::Fx(l)) => {
+            pass!(b.blend, a.blend, l.blend);
+            pass!(b.colors, a.colors, l.colors);
+            if b.filter == a.filter && l.filter == a.filter {
+                pass!(b.curves, a.curves, l.curves);
+                pass!(b.moving, a.moving, l.moving);
+                pass!(b.source, a.source, l.source);
+            }
+        }
+        (LayerKind::Audio(b), LayerKind::Audio(a), LayerKind::Audio(l)) => {
+            pass!(b.mute, a.mute, l.mute);
         }
         _ => {}
     }
@@ -14627,6 +14683,34 @@ mod tests {
         let t = TextLayer { pos: pos2(x, 0.0), text: "ab".into(), size, color: Color32::WHITE, family: String::new(), style: String::new(), bg: None, wrap: 0.0, rotation: 0.0, blend: Blend::Normal, align: Default::default(), look: Default::default() };
         let id = d.insert("t".into(), LayerKind::Text(t), None);
         d.get(id).unwrap().clone()
+    }
+
+    /// A filter value set on several FX layers reaches all of the same
+    /// filter; a filter change gives each its own kept settings (APP-13).
+    #[test]
+    fn fx_edits_spread_to_the_selection() {
+        use crate::doc::{Filter, FxLayer};
+        let mut d = Document::default();
+        let a = d.insert("a".into(), LayerKind::Fx(FxLayer::new(Filter::Blur)), None);
+        let b = d.insert("b".into(), LayerKind::Fx(FxLayer::new(Filter::Blur)), None);
+        let before = d.get(a).unwrap().clone();
+        let mut after = before.clone();
+        let LayerKind::Fx(f) = &mut after.kind else { unreachable!() };
+        f.v[0] += 7.0;
+        let want = f.v[0];
+        let mut other = d.get(b).unwrap().clone();
+        spread_to(&before, &after, &mut other);
+        let LayerKind::Fx(o) = &other.kind else { unreachable!() };
+        assert_eq!(o.v[0], want);
+        // a new filter: taken, with its own settings
+        let mut after2 = after.clone();
+        let LayerKind::Fx(f2) = &mut after2.kind else { unreachable!() };
+        f2.set_filter(Filter::Glow);
+        f2.v[1] += 3.0;
+        spread_to(&after, &after2, &mut other);
+        let LayerKind::Fx(o) = &other.kind else { unreachable!() };
+        assert_eq!(o.filter, Filter::Glow);
+        assert_eq!(o.v, Filter::Glow.defaults());
     }
 
     #[test]

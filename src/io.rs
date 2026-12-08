@@ -341,10 +341,18 @@ fn stated_version(json: &[u8]) -> u32 {
 pub fn load_project(path: &Path) -> Result<Document, String> {
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| e.to_string())?;
+    // what a part may unpack to, and the whole file: a few kilobytes can
+    // claim gigabytes (a damaged or made-up file)
+    let mut budget: u64 = LOAD_BUDGET;
     let mut read = |name: &str| -> Result<Vec<u8>, String> {
-        let mut e = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        let e = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        let cap = if name == "doc.json" { 64 << 20 } else if name.starts_with("tiles") { (TILE * TILE * 4) as u64 } else { 1 << 30 };
         let mut v = Vec::new();
-        e.read_to_end(&mut v).map_err(|e| e.to_string())?;
+        e.take(cap.min(budget) + 1).read_to_end(&mut v).map_err(|e| e.to_string())?;
+        if v.len() as u64 > cap.min(budget) {
+            return Err(format!("{name}: {}", crate::i18n::tr("파일이 너무 큼")));
+        }
+        budget -= v.len() as u64;
         Ok(v)
     };
     let json = read("doc.json")?;
@@ -406,6 +414,9 @@ pub fn load_project(path: &Path) -> Result<Document, String> {
                 if let Some(bk) = base_tiles {
                     let mut base = crate::doc::TileMap::default();
                     for [x, y] in bk {
+                        if base.contains_key(&(x, y)) {
+                            continue;
+                        }
                         let px = read(&format!("tiles_base/{}/{}_{}.raw", fl.id, x, y))?;
                         if px.len() == (TILE * TILE * 4) as usize {
                             base.insert((x, y), Arc::new(Tile { rev: next_rev(), px }));
@@ -414,6 +425,9 @@ pub fn load_project(path: &Path) -> Result<Document, String> {
                     r.rec_base = Some(base);
                 }
                 for [x, y] in tiles {
+                    if r.tiles.contains_key(&(x, y)) {
+                        continue;
+                    }
                     let px = read(&format!("tiles/{}/{}_{}.raw", fl.id, x, y))?;
                     if px.len() == (TILE * TILE * 4) as usize {
                         r.tiles.insert((x, y), Arc::new(Tile { rev: next_rev(), px }));
@@ -451,7 +465,57 @@ pub fn load_project(path: &Path) -> Result<Document, String> {
         c.anim.split_channels();
     }
     crate::persp::to_eye_level(&mut doc);
+    sanitize(&mut doc);
     Ok(doc)
+}
+
+/// The most a project may unpack to when opened.
+const LOAD_BUDGET: u64 = 8 << 30;
+
+/// Values a damaged or made-up file could hold that the rest of the program
+/// does not expect: brought into range, or dropped.
+fn sanitize(doc: &mut Document) {
+    let fin = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
+    let tl = &mut doc.timeline;
+    tl.fps = fin(tl.fps, 1.0, 240.0, 30.0);
+    tl.duration = fin(tl.duration, 0.1, 24.0 * 3600.0, 10.0);
+    // one layer per id
+    let mut seen = std::collections::HashSet::new();
+    doc.layers.retain(|l| seen.insert(l.id));
+    let fix_anim = |a: &mut crate::anim::Anim| {
+        a.keys.retain(|k| k.t.is_finite());
+        a.keys.sort_by(|x, y| x.t.total_cmp(&y.t));
+        a.video_start = fin(a.video_start, -1e7, 1e7, 0.0);
+        if a.span.is_some_and(|[s, e]| !s.is_finite() || !e.is_finite()) {
+            a.span = None;
+        }
+    };
+    for l in &mut doc.layers {
+        if let Some(a) = l.anim.as_mut() {
+            fix_anim(a);
+        }
+        if let LayerKind::Image(im) = &mut l.kind {
+            if !(im.scale.is_finite() && im.scale > 0.0) {
+                im.scale = 1.0;
+            }
+            // a video of no size, or of more than 16384 a side, stays a still
+            if im.video.as_ref().is_some_and(|v| v.info.width == 0 || v.info.height == 0 || v.info.width > 16384 || v.info.height > 16384) {
+                im.video = None;
+            }
+            if let Some(v) = im.video.as_mut() {
+                v.speed = fin(v.speed, 0.01, 100.0, 1.0);
+                v.time = fin(v.time, 0.0, 1e7, 0.0);
+                v.info.fps = fin(v.info.fps, 0.1, 1000.0, 30.0);
+                v.info.duration = fin(v.info.duration, 0.0, 1e7, 0.0);
+            }
+        }
+    }
+    for c in &mut doc.cameras {
+        fix_anim(&mut c.anim);
+    }
+    // new ids start past every id the file uses
+    let most = doc.layers.iter().map(|l| l.id).chain(doc.spaces.iter().map(|s| s.id)).chain(doc.spaces.iter().flat_map(|s| s.walls.iter().map(|w| w.id))).chain(doc.cameras.iter().map(|c| c.id)).max().unwrap_or(0);
+    doc.next_id = doc.next_id.max(most);
 }
 
 /// Sound clips of older files become sound layers: same time, trim, volume and

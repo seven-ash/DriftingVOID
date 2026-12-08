@@ -561,6 +561,10 @@ pub fn render_ss(doc: &Document, center: Pos2, size: egui::Vec2, rot: f32, scale
     SS_K.with(|c| c.set(1.0));
     let big = big?;
     let (w, h) = (big.width() / k, big.height() / k);
+    // under a pixel at the output scale: nothing to average, drawn as it is
+    if w == 0 || h == 0 {
+        return render_rotated(doc, center, size, rot, scale, bg);
+    }
     let mut out = Pixmap::new(w.max(1), h.max(1)).ok_or(crate::i18n::tr("이미지 버퍼를 만들 수 없음"))?;
     let (bw, src) = (big.width() as usize, big.data());
     // average in linear light (premultiplied), then back to sRGB; both ways by

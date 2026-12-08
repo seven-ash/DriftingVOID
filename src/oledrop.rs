@@ -298,6 +298,7 @@ mod win {
     const DROPEFFECT_COPY: u32 = 1;
     const S_OK: i32 = 0;
     const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+    const E_POINTER: i32 = 0x8000_4003u32 as i32;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
     // ------------------------------------------------------------ the data object
@@ -357,13 +358,23 @@ mod win {
                 if std::mem::transmute::<*const c_void, GetData>(self.vt(3))(self.0, &f, &mut m) != S_OK {
                     return None;
                 }
+                // only the medium asked for, with a handle
+                if m.tymed != TYMED_HGLOBAL || m.h.is_null() {
+                    ReleaseStgMedium(&mut m);
+                    return None;
+                }
                 let n = DragQueryFileW(m.h, u32::MAX, std::ptr::null_mut(), 0);
                 let mut out = Vec::new();
                 for i in 0..n {
                     let len = DragQueryFileW(m.h, i, std::ptr::null_mut(), 0) as usize;
                     let mut buf = vec![0u16; len + 1];
-                    DragQueryFileW(m.h, i, buf.as_mut_ptr(), buf.len() as u32);
-                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                    let got = DragQueryFileW(m.h, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                    if got == 0 || got > len {
+                        continue;
+                    }
+                    // as the system names it: a lone surrogate is a valid NTFS name
+                    use std::os::windows::ffi::OsStringExt;
+                    out.push(PathBuf::from(std::ffi::OsString::from_wide(&buf[..got])));
                 }
                 ReleaseStgMedium(&mut m);
                 Some(out)
@@ -513,6 +524,13 @@ mod win {
     unsafe extern "system" fn query_interface(this: *mut Target, riid: *const [u8; 16], out: *mut *mut c_void) -> i32 {
         // IUnknown {00000000-…-C000-000000000046}, IDropTarget {00000122-…}
         unsafe {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if riid.is_null() {
+                *out = std::ptr::null_mut();
+                return E_POINTER;
+            }
             if *riid == iid(0) || *riid == iid(0x122) {
                 *out = this as _;
                 add_ref(this);
@@ -532,14 +550,23 @@ mod win {
     }
     unsafe extern "system" fn drag_enter(this: *mut Target, obj: *mut c_void, _: u32, _: PointL, effect: *mut u32) -> i32 {
         unsafe {
-            let ok = !obj.is_null() && Data(obj).usable();
+            if effect.is_null() {
+                return E_POINTER;
+            }
+            // a copy, if the source allows one
+            let ok = !obj.is_null() && *effect & DROPEFFECT_COPY != 0 && Data(obj).usable();
             (*this).accept.store(ok, Ordering::Relaxed);
             *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
         }
         S_OK
     }
     unsafe extern "system" fn drag_over(this: *mut Target, _: u32, _: PointL, effect: *mut u32) -> i32 {
-        unsafe { *effect = if (*this).accept.load(Ordering::Relaxed) { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
+        unsafe {
+            if effect.is_null() {
+                return E_POINTER;
+            }
+            *effect = if (*this).accept.load(Ordering::Relaxed) && *effect & DROPEFFECT_COPY != 0 { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        }
         S_OK
     }
     unsafe extern "system" fn drag_leave(this: *mut Target) -> i32 {
@@ -548,8 +575,12 @@ mod win {
     }
     unsafe extern "system" fn drop(this: *mut Target, obj: *mut c_void, _: u32, pt: PointL, effect: *mut u32) -> i32 {
         unsafe {
+            if effect.is_null() {
+                return E_POINTER;
+            }
+            let allowed = *effect & DROPEFFECT_COPY != 0;
             *effect = DROPEFFECT_NONE;
-            if obj.is_null() {
+            if obj.is_null() || !allowed {
                 return S_OK;
             }
             let mut p = pt;
@@ -578,6 +609,8 @@ mod win {
             let hr = RegisterDragDrop(hwnd, t as _);
             if hr != S_OK {
                 eprintln!("drop target: RegisterDragDrop failed 0x{:08X}", hr as u32);
+                // not registered: nothing holds the target
+                std::mem::drop(Box::from_raw(t));
             }
         }
     }

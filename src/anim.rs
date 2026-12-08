@@ -319,13 +319,13 @@ impl Anim {
     }
 
     pub fn sort(&mut self) {
-        self.keys.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        self.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
 
     /// State at `t` (held before the first and after the last key), value by
     /// value: each one from the keys that hold it, `base` for values never keyed.
     pub fn sample_on(&self, t: f64, base: &Key) -> Option<Key> {
-        if self.keys.is_empty() {
+        if self.keys.is_empty() || !t.is_finite() {
             return None;
         }
         let mut out = Key { t, ..*base };
@@ -338,7 +338,7 @@ impl Anim {
             } else if t >= last.t {
                 **last
             } else {
-                let i = ks.partition_point(|k| k.t <= t) - 1;
+                let i = ks.partition_point(|k| k.t <= t).saturating_sub(1).min(ks.len() - 2);
                 let (a, b) = (ks[i], ks[i + 1]);
                 let u = ((t - a.t) / (b.t - a.t).max(1e-9)).clamp(0.0, 1.0);
                 a.mix(b, a.ease.shape(u), t)
