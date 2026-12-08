@@ -59,7 +59,11 @@ impl Stepper {
 
     /// The dabs from the last point to `p` (the first point is one dab).
     pub fn push(&mut self, p: Pos2, pressure: f32, out: &mut Vec<Dab>) {
-        let pressure = pressure.clamp(0.0, 1.0);
+        // a point that is not a number (a damaged file) lays nothing
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return;
+        }
+        let pressure = if pressure.is_finite() { pressure.clamp(0.0, 1.0) } else { 1.0 };
         match self.last {
             None => {
                 let r = self.radius_at(pressure);
@@ -71,22 +75,25 @@ impl Stepper {
             }
             Some((q, qp)) => {
                 let d = p - q;
-                let dist = d.length();
-                if dist < 1e-4 {
+                let dist = (d.x as f64).hypot(d.y as f64);
+                if !dist.is_finite() || dist < 1e-4 {
                     return;
                 }
-                // `t` is the position of the previous dab relative to q along the segment.
-                let mut t = -self.carry;
+                // `t` is the position of the previous dab relative to q along
+                // the segment; in f64, as in f32 a step of 0.35 is lost past
+                // 2^23 px and the loop would never end
+                let mut t = -(self.carry as f64);
                 loop {
-                    let pr = qp + (pressure - qp) * (t.max(0.0) / dist).min(1.0);
-                    let step = (self.radius_at(pr) * 0.12).max(0.35);
+                    let pr = qp + (pressure - qp) * ((t.max(0.0) / dist).min(1.0) as f32);
+                    let step = ((self.radius_at(pr) * 0.12).max(0.35)) as f64;
                     if t + step > dist {
-                        self.carry = dist - t;
+                        self.carry = (dist - t) as f32;
                         break;
                     }
                     t += step;
-                    let c = q + d * (t / dist);
-                    let pr = qp + (pressure - qp) * (t / dist);
+                    let f = (t / dist) as f32;
+                    let c = q + d * f;
+                    let pr = qp + (pressure - qp) * f;
                     let r = self.radius_at(pr);
                     if self.shows(c, r) {
                         out.push(Dab { c, r, a: self.alpha_at(pr) });
@@ -133,7 +140,9 @@ pub struct BStroke {
 }
 
 impl BStroke {
-    pub fn new(pts: Vec<[f32; 3]>, p: BrushParams) -> Self {
+    pub fn new(mut pts: Vec<[f32; 3]>, p: BrushParams) -> Self {
+        // points that are not numbers (a damaged file) are dropped
+        pts.retain(|q| q[0].is_finite() && q[1].is_finite());
         let mut b = Rect::NOTHING;
         for q in &pts {
             b = b.union(Rect::from_min_max(pos2(q[0], q[1]), pos2(q[0], q[1])));
@@ -162,7 +171,7 @@ impl BStroke {
     /// nor the 0.35 px spacing (`Stepper`) comes in, and the spacing is
     /// 0.12 of the radius in layer units at any scale.
     pub fn steady_from(&self) -> f32 {
-        (0.35 / 0.12 / self.min_r) * 1.0001
+        if self.min_r.is_finite() && self.min_r > 0.0 { (0.35 / 0.12 / self.min_r) * 1.0001 } else { f32::INFINITY }
     }
 
     /// The dabs that paint this stroke at `s` target pixels per layer unit,
@@ -462,6 +471,24 @@ mod tests {
             assert!((a.c - b.c).length() < 0.05 && (a.r - b.r).abs() < 1e-3 && (a.a - b.a).abs() < 1e-4, "{a:?} {b:?}");
         }
         assert!(fast.len() * 20 < all.len(), "{} of {}", fast.len(), all.len());
+    }
+
+    /// A long segment far out, or a point that is not a number, ends: the
+    /// position along a segment is kept in f64 (in f32 a 0.35 px step is
+    /// lost past 2^23 px and the loop never ended).
+    #[test]
+    fn far_and_broken_points_end() {
+        let mut st = Stepper::clipped(params(1.0), 1.0, Rect::from_min_size(pos2(1.6e7, -10.0), Vec2::splat(20.0)));
+        let mut out = Vec::new();
+        st.push(pos2(0.0, 0.0), 1.0, &mut out);
+        st.push(pos2(1.7e7, 0.0), 1.0, &mut out);
+        assert!(!out.is_empty() && out.iter().all(|d| d.c.x.is_finite()));
+        st.push(pos2(f32::NAN, 0.0), f32::NAN, &mut out);
+        st.push(pos2(1.7e7 + 5.0, 0.0), f32::NAN, &mut out);
+        assert!(out.iter().all(|d| d.c.x.is_finite() && d.a.is_finite()));
+        let s = BStroke::new(vec![[0.0, 0.0, 1.0], [f32::NAN, 1.0, 1.0], [10.0, 0.0, 1.0]], params(-3.0));
+        assert_eq!(s.pts.len(), 2);
+        assert!(s.steady_from().is_infinite());
     }
 
     /// From `steady_from` up, the dabs of one scale, multiplied, are the

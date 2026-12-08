@@ -58,7 +58,7 @@ pub fn decode(path: &Path, rate: u32) -> Result<AudioData, String> {
     let t = crate::video::tools().ok_or_else(crate::video::missing)?;
     let mut cmd = Command::new(&t.ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
+        .arg(crate::video::file_arg(path.as_ref()))
         .args(["-vn", "-sn", "-ac", "2", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

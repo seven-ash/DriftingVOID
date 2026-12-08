@@ -28,6 +28,16 @@ pub struct Tools {
     pub ffprobe: PathBuf,
 }
 
+/// A path given to ffmpeg or ffprobe as a file and nothing else: with
+/// `file:` in front, a name from a project (someone else's, perhaps) can not
+/// be read as a web address, another protocol (`concat:`, `lavfi`) or an
+/// option (a name starting with `-`).
+pub fn file_arg(p: &Path) -> std::ffi::OsString {
+    let mut s = std::ffi::OsString::from("file:");
+    s.push(p.as_os_str());
+    s
+}
+
 fn no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -139,7 +149,7 @@ pub fn probe(path: &Path) -> Result<VideoInfo, String> {
     let out = no_window(
         Command::new(&t.ffprobe)
             .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
-            .arg(path)
+            .arg(file_arg(path))
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped()),
@@ -209,7 +219,7 @@ fn decode_args_fmt(path: &Path, t: f64, size: (u32, u32), nv12: bool, hwaccel: &
     a.push("-ss".into());
     a.push(format!("{:.4}", t.max(0.0)).into());
     a.push("-i".into());
-    a.push(path.into());
+    a.push(file_arg(path));
     a.push("-vf".into());
     // a GIF's frames last as long as each says: made steady at its average
     // rate, as the players count frames by it
@@ -275,7 +285,7 @@ fn last_frame(path: &Path, size: (u32, u32)) -> Option<image::RgbaImage> {
     for s in ["-v", "error", "-nostdin", "-hwaccel", "auto", "-sseof", "-1", "-i"] {
         args.push(s.into());
     }
-    args.push(path.into());
+    args.push(file_arg(path));
     args.push("-vf".into());
     args.push(format!("scale={}:{}:flags=bicubic", size.0, size.1).into());
     for s in ["-an", "-sn", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"] {

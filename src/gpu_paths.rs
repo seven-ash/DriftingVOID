@@ -227,7 +227,9 @@ impl Glyphs {
 fn font_key(t: &TextLayer) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&t.family, &t.style).hash(&mut h);
+    // before the font scan ends a family may stand in for another: its
+    // glyph numbers are not the real font's
+    (&t.family, &t.style, crate::fontdb::families().is_some()).hash(&mut h);
     h.finish()
 }
 

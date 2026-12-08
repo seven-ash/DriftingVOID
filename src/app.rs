@@ -1060,6 +1060,10 @@ pub struct App {
     cursor_world: Option<Pos2>,
     font_ui: FontUi,
     egui_fonts: std::collections::HashSet<String>,
+    /// A brush or pen layer the tool made for the drag under way: it goes
+    /// again if the drag leaves it empty. Layers emptied any other way stay
+    /// (Delete empties and keeps, DECISIONS).
+    fresh_paint: Option<LayerId>,
     palette: Option<Palette>,
     restore_tool: Option<Tool>,
     ui_hidden: bool,
@@ -1146,6 +1150,10 @@ pub struct App {
     scrub_tx: std::sync::mpsc::Sender<(LayerId, u64, f64, image::RgbaImage)>,
     scrub_rx: std::sync::mpsc::Receiver<(LayerId, u64, f64, image::RgbaImage)>,
     scrub_gen: std::collections::HashMap<LayerId, u64>,
+    /// Scrub requests are numbered across documents; an answer numbered at
+    /// or below `scrub_floor` was asked by a document closed since.
+    scrub_seq: u64,
+    scrub_floor: u64,
     scrub_want: std::collections::HashMap<LayerId, f64>,
     scrub_busy: usize,
     scrub_shown: std::collections::HashMap<LayerId, u64>,
@@ -1460,6 +1468,7 @@ impl App {
             cursor_world: None,
             font_ui: FontUi::default(),
             egui_fonts: Default::default(),
+            fresh_paint: None,
             palette: None,
             restore_tool: None,
             ui_hidden: false,
@@ -1517,6 +1526,8 @@ impl App {
             scrub_tx: scrub_ch.0,
             scrub_rx: scrub_ch.1,
             scrub_gen: Default::default(),
+            scrub_seq: 0,
+            scrub_floor: 0,
             scrub_want: Default::default(),
             scrub_busy: 0,
             scrub_shown: Default::default(),
@@ -2282,17 +2293,19 @@ impl App {
             }
         }
         if self.changed && self.drag.is_none() && !typing {
-            // drawing layers are created on demand, so empty ones just go away
-            let before = self.doc.layers.len();
-            // (masks stay: an empty mask is a valid "hide nothing" mask)
-            self.doc.layers.retain(|l| match &l.kind {
-                LayerKind::Raster(_) if l.mask_of.is_some() => true,
-                LayerKind::Raster(r) => !r.is_blank(),
-                LayerKind::Vector(v) => !v.strokes.is_empty(),
-                _ => true,
-            });
-            if self.doc.layers.len() != before {
-                self.fix_sel();
+            // a drawing layer made for the drag that just ended goes again if
+            // it stayed empty (a click that laid nothing); any other emptied
+            // layer stays
+            if let Some(id) = self.fresh_paint.take() {
+                let empty = self.doc.get(id).is_some_and(|l| match &l.kind {
+                    LayerKind::Raster(r) => l.mask_of.is_none() && r.is_blank(),
+                    LayerKind::Vector(v) => v.strokes.is_empty(),
+                    _ => false,
+                });
+                if empty {
+                    self.doc.layers.retain(|l| l.id != id && l.mask_of != Some(id));
+                    self.fix_sel();
+                }
             }
             let prev = std::mem::replace(&mut self.committed, self.doc.clone());
             self.doc_rev += 1;
@@ -2495,6 +2508,8 @@ impl App {
         self.warm.clear();
         self.scrub_want.clear();
         self.scrub_gen.clear();
+        self.scrub_floor = self.scrub_seq;
+        crate::oledrop::new_document();
         self.scrub_shown.clear();
         self.tl_arm = None;
         self.tl_drag = None;
@@ -2733,7 +2748,8 @@ impl App {
         let hit = crate::vcache::get(&v.path, t);
         crate::vcache::SCRUBS[hit.is_none() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = hit {
-            let g = self.scrub_gen.get(&id).copied().unwrap_or(0) + 1;
+            self.scrub_seq += 1;
+            let g = self.scrub_seq;
             self.scrub_gen.insert(id, g);
             self.scrub_shown.insert(id, g);
             self.scrub_want.remove(&id);
@@ -2749,7 +2765,8 @@ impl App {
             let Some((&id, &t)) = self.scrub_want.iter().next() else { return };
             self.scrub_want.remove(&id);
             let Some(v) = self.video_of(id) else { continue };
-            let g = self.scrub_gen.get(&id).copied().unwrap_or(0) + 1;
+            self.scrub_seq += 1;
+            let g = self.scrub_seq;
             self.scrub_gen.insert(id, g);
             let tx = self.scrub_tx.clone();
             let path = PathBuf::from(&v.path);
@@ -2868,7 +2885,7 @@ impl App {
             self.scrub_busy = self.scrub_busy.saturating_sub(1);
             // any answer newer than what is shown goes up at once (dragging shows
             // frames along the way, the last request still wins)
-            if self.scrub_shown.get(&id).is_none_or(|s| g > *s) && img.width() > 1 {
+            if g > self.scrub_floor && self.scrub_shown.get(&id).is_none_or(|s| g > *s) && img.width() > 1 {
                 self.scrub_shown.insert(id, g);
                 self.set_video_frame(id, t, img);
             }
@@ -3277,6 +3294,10 @@ impl App {
     /// of similar colour, softens its edge with a guided filter (the picture as the
     /// guide) and hides it (or shows it again).
     fn wand_fill(&mut self, mid: LayerId, w: Pos2, on: bool) {
+        // a locked mask keeps what it has
+        if self.doc.get(mid).is_none_or(|l| l.locked) {
+            return;
+        }
         self.adopt_photo(mid, w);
         if self.doc.get(mid).and_then(|l| l.mask_of).is_none() {
             return;
@@ -3608,7 +3629,7 @@ impl App {
 
     /// The mask the scissors draw into, when they are the tool in use.
     fn scissor_target(&self) -> Option<LayerId> {
-        self.wand.filter(|_| self.wand_mode == 2 && self.selecting()).filter(|mid| self.doc.get(*mid).is_some_and(|l| l.mask_of.is_some()))
+        self.wand.filter(|_| self.wand_mode == 2 && self.selecting()).filter(|mid| self.doc.get(*mid).is_some_and(|l| l.mask_of.is_some() && !l.locked))
     }
 
     /// The mask's selection modes (자동 선택, 그랩컷, 가위) act only with the
@@ -3741,6 +3762,9 @@ impl App {
     /// surroundings (colour models + edges) is hidden (or shown again). Coverage
     /// already painted in the box counts as certain.
     fn grabcut_fill(&mut self, mid: LayerId, rect: Rect, on: bool) {
+        if self.doc.get(mid).is_none_or(|l| l.locked) {
+            return;
+        }
         self.adopt_photo(mid, rect.center());
         use crate::segment::{BG, FG, PR_FG};
         if self.doc.get(mid).and_then(|l| l.mask_of).is_none() {
@@ -4427,9 +4451,16 @@ impl App {
                     if b <= a || (looping && a >= m1.max(s0)) {
                         continue;
                     }
-                    let (xa, xb) = (x_of(a), x_of(b));
+                    // only the part in view: a long still at a fine scale is
+                    // millions of pixels wide
+                    let (xa, xb) = (x_of(a).max(rect.left() - bar.height()), x_of(b).min(rect.right()));
+                    if xb <= xa {
+                        continue;
+                    }
                     let pc = p.with_clip_rect(Rect::from_min_max(pos2(xa, bar.top()), pos2(xb, bar.bottom())).intersect(rect));
-                    let mut x = xa - bar.height();
+                    // the stripes stay put while scrolling: start on their 6 px grid
+                    let x0 = x_of(a) - bar.height();
+                    let mut x = x0 + ((xa - bar.height() - x0) / 6.0).floor().max(0.0) * 6.0;
                     while x < xb {
                         pc.line_segment([pos2(x, bar.bottom()), pos2(x + bar.height(), bar.top())], Stroke::new(1.0, VIDEO_COLOR.gamma_multiply(0.45)));
                         x += 6.0;
@@ -4899,26 +4930,7 @@ impl App {
             self.audio_busy.remove(&path);
             match res {
                 Ok(d) => {
-                    let dur = d.duration();
                     self.audio_cache.insert(path.clone(), Some(Arc::new(d)));
-                    // first decode sets the source length (and a new layer's span end);
-                    // a long sound stretches the timeline
-                    let mut grow = 0.0f64;
-                    for l in &mut self.doc.layers {
-                        let LayerKind::Audio(a) = &mut l.kind else { continue };
-                        if a.path != path || a.len > 0.0 {
-                            continue;
-                        }
-                        a.len = dur;
-                        let an = l.anim.get_or_insert_with(Default::default);
-                        let [s0, e0] = an.span.unwrap_or([0.0, 0.0]);
-                        let e = if e0 <= s0 { s0 + (dur - an.video_start).max(0.0) } else { e0 };
-                        an.span = Some([s0, e]);
-                        grow = grow.max(e);
-                    }
-                    if grow > self.doc.timeline.duration {
-                        self.doc.timeline.duration = grow.ceil();
-                    }
                 }
                 Err(e) => {
                     self.audio_cache.remove(&path);
@@ -4929,6 +4941,16 @@ impl App {
                     self.audio_cache.insert(path, None);
                 }
             }
+        }
+        // a decoded sound sets its clips' source length (and a new clip's span
+        // end); a long sound stretches the timeline. Every frame, and in the
+        // undo base too: a clip brought back by undo from before its decode
+        // has no length yet, and the decode is not done again
+        let grow = fill_audio_lens(&mut self.doc, &self.audio_cache);
+        fill_audio_lens(&mut self.committed, &self.audio_cache);
+        if grow > self.doc.timeline.duration {
+            self.doc.timeline.duration = grow.ceil();
+            self.committed.timeline.duration = self.doc.timeline.duration;
         }
         // decode what the document needs (clips, videos with sound)
         let mut need: Vec<String> = Vec::new();
@@ -5436,9 +5458,20 @@ impl App {
     // ------------------------------------------------------------ layer ops
 
     fn delete_selected(&mut self) {
+        self.delete_picked(true);
+    }
+
+    /// Removes the picked parts of layers (strokes, pixels) and, with
+    /// `layers`, the selected layers too. Delete passes false: a photo picked
+    /// together with strokes stays (DECISIONS: Delete never removes a layer).
+    fn delete_picked(&mut self, layers: bool) {
         let ids = self.selected_ids();
         let sub = std::mem::take(&mut self.sub);
+        let open = |doc: &Document, id: LayerId| doc.get(id).is_some_and(|l| !l.locked);
         for (id, mut idx) in sub.strokes {
+            if !open(&self.doc, id) {
+                continue;
+            }
             if let Some(LayerKind::Vector(v)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
                 idx.sort_unstable();
                 for i in idx.into_iter().rev() {
@@ -5451,6 +5484,9 @@ impl App {
             }
         }
         for (id, polys) in sub.pixels {
+            if !open(&self.doc, id) {
+                continue;
+            }
             if let Some(LayerKind::Raster(r)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
                 r.bake();
                 *r = r.lift(&polys).1;
@@ -5458,7 +5494,10 @@ impl App {
                 self.modified = true;
             }
         }
-        if ids.is_empty() {
+        if !layers || ids.is_empty() {
+            if self.changed {
+                self.mark();
+            }
             return;
         }
         self.doc.layers.retain(|l| !ids.contains(&l.id) && !l.mask_of.is_some_and(|o| ids.contains(&o)));
@@ -5690,6 +5729,7 @@ impl App {
         };
         let id = self.doc.insert(name, kind, None);
         self.sel = Some(id);
+        self.fresh_paint = Some(id);
         self.mark();
         id
     }
@@ -5898,6 +5938,8 @@ impl App {
             if empty {
                 if let Some(i) = self.doc.index_of(id) {
                     self.doc.layers.remove(i);
+                    // its masks go with it
+                    self.doc.layers.retain(|l| l.mask_of != Some(id));
                     if self.sel == Some(id) {
                         self.sel = None;
                     }
@@ -6354,7 +6396,7 @@ impl App {
             }
             Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse => {
                 if self.tool == Tool::Rect {
-                    if let Some(mid) = self.sel_layer().filter(|l| l.mask_of.is_some()).map(|l| l.id) {
+                    if let Some(mid) = self.sel_layer().filter(|l| l.mask_of.is_some() && !l.locked).map(|l| l.id) {
                         let clear = mods.alt;
                         self.mask_rect = Some((mid, !clear));
                     }
@@ -6478,7 +6520,8 @@ impl App {
                 self.view3d = Some(crate::view3d::View3d::user(sid, &cam));
             }
             self.finish_text_edit();
-            self.drag = None;
+            // a drag in 2D ends as Esc would end it (its temporary pieces go)
+            self.cancel_drag();
             self.ws3d = true;
             self.status = crate::i18n::tr("3D 작업 공간 · Tab: 2D로 · 꾹 누르면 미리보기").into();
         }
@@ -7410,7 +7453,7 @@ impl App {
                 // a selected line/shape follows along
                 if matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse) {
                     if let Some(id) = self.sel {
-                        if let Some(LayerKind::Shape(s)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
+                        if let Some(LayerKind::Shape(s)) = self.doc.get_mut(id).filter(|l| !l.locked).map(|l| &mut l.kind) {
                             s.width = v;
                             self.changed = true;
                             self.modified = true;
@@ -7605,10 +7648,10 @@ impl App {
                 let mut c = orig.crop;
                 if *handle == 8 {
                     let d = (src - *start_src).round();
-                    let d = vec2(
-                        d.x.clamp(full.min.x - c.min.x, full.max.x - c.max.x),
-                        d.y.clamp(full.min.y - c.min.y, full.max.y - c.max.y),
-                    );
+                    // a crop larger than the source (its file was replaced by a
+                    // smaller one) does not move: clamp would panic with lo > hi
+                    let fit = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { 0.0 };
+                    let d = vec2(fit(d.x, full.min.x - c.min.x, full.max.x - c.max.x), fit(d.y, full.min.y - c.min.y, full.max.y - c.max.y));
                     c = c.translate(d);
                 } else {
                     let p = src.round().clamp(full.min, full.max);
@@ -8530,8 +8573,10 @@ impl App {
         // timeline (also in the 3D workspace)
         if k(cmd, Key::T) {
             self.doc.timeline.on = !self.doc.timeline.on;
-            if !self.doc.timeline.on && self.tl_play.take().is_some() {
-                self.playing.clear();
+            // closing it while playing stops as the play button does: the sound
+            // and the pre-roll too (a pre-roll left set stopped every video)
+            if !self.doc.timeline.on && self.tl_play.is_some() {
+                self.tl_toggle_play();
             }
             self.status = if self.doc.timeline.on { crate::i18n::tr("타임라인 켬 · Alt+A 재생 · I 키 넣기 · , . 프레임").into() } else { crate::i18n::tr("타임라인 끔").into() };
         }
@@ -8565,9 +8610,12 @@ impl App {
         } else if self.wand.is_some() && k(Modifiers::NONE, Key::Escape) {
             self.wand = None;
         }
-        if self.scissor.is_some() && (k(Modifiers::NONE, Key::Enter) || k(Modifiers::SHIFT, Key::Enter)) {
+        if self.scissor.is_some() {
+            // Shift+Enter first: a plain Enter pattern takes Shift+Enter too
             let refine = k(Modifiers::SHIFT, Key::Enter);
-            self.scissor_close(refine);
+            if refine || k(Modifiers::NONE, Key::Enter) {
+                self.scissor_close(refine);
+            }
         }
         if self.doc.timeline.on && !self.tl_sel.is_empty() && (k(Modifiers::NONE, Key::Delete) || k(Modifiers::NONE, Key::Backspace)) {
             self.delete_selected_keys();
@@ -8674,7 +8722,7 @@ impl App {
         }
         if k(Modifiers::NONE, Key::Delete) {
             if has_part {
-                self.delete_selected();
+                self.delete_picked(false);
             } else {
                 self.clear_selected();
             }
@@ -10857,11 +10905,13 @@ impl App {
     fn apply_pal(&mut self, target: PalTarget, c: Color32) {
         // a field of a selected layer goes to every selected layer of its kind
         // (as the panel's own edits do; locked ones keep theirs)
+        // (a palette left open on a layer locked since changes nothing either)
         let ids = |app: &Self, id: LayerId| -> Vec<LayerId> {
+            let open = |i: LayerId| app.doc.get(i).is_some_and(|l| !l.locked);
             if !app.is_selected(id) {
-                return vec![id];
+                return if open(id) { vec![id] } else { Vec::new() };
             }
-            app.selected_ids().into_iter().filter(|&i| i == id || app.doc.get(i).is_some_and(|l| !l.locked)).collect()
+            app.selected_ids().into_iter().filter(|&i| open(i)).collect()
         };
         let force = match target {
             PalTarget::Main => {
@@ -10891,7 +10941,7 @@ impl App {
                 Some((id, Force::ShapeFill(Some(c))))
             }
             PalTarget::FxColor(id, i) => {
-                if let Some(LayerKind::Fx(fx)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
+                if let Some(LayerKind::Fx(fx)) = self.doc.get_mut(id).filter(|l| !l.locked).map(|l| &mut l.kind) {
                     fx.colors[i.min(1)] = c.to_srgba_unmultiplied();
                     self.mark();
                 }
@@ -13678,7 +13728,9 @@ impl eframe::App for App {
         if std::env::var_os("DV_PASTE").is_some() && self.frames == 30 {
             self.paste();
         }
-        for (d, at) in crate::oledrop::take() {
+        // drops wait while a dialog is up
+        let drops = if self.pending.is_some() || !self.rec_found.is_empty() { Vec::new() } else { crate::oledrop::take() };
+        for (d, at) in drops {
             let ppp = ctx.pixels_per_point();
             let at = at.map(|p| pos2(p[0] / ppp, p[1] / ppp)).filter(|p| self.canvas_rect.contains(*p)).map(|p| self.xf().s2w(p)).unwrap_or_else(|| self.view_center_world());
             self.take_drop(d, at);
@@ -13712,7 +13764,13 @@ impl eframe::App for App {
             theme::set_light(light);
             theme::apply_visuals(&ctx);
         }
-        self.handle_shortcuts(&ctx);
+        // a save question or the recovery dialog is up: the document behind
+        // it takes no keys (Backspace, Ctrl+Z, Ctrl+N would change it or the
+        // pending choice)
+        let modal = self.pending.is_some() || !self.rec_found.is_empty();
+        if !modal {
+            self.handle_shortcuts(&ctx);
+        }
         crate::persp::follow_photos(&mut self.doc);
         crate::persp::sync_walls(&mut self.doc);
         sync_masks(&mut self.doc, self.drag.is_some() || self.tl_play.is_some());
@@ -14726,4 +14784,25 @@ mod tests {
         }
         assert!(split.is_empty(), "{} split: {:?}", split.len(), &split[..split.len().min(6)]);
     }
+}
+
+/// Sets the source length of audio clips that have none yet from their
+/// decoded sound, and a new clip's span end; the furthest span end set.
+fn fill_audio_lens(doc: &mut Document, cache: &std::collections::HashMap<String, Option<Arc<crate::audio::AudioData>>>) -> f64 {
+    let mut grow = 0.0f64;
+    for l in &mut doc.layers {
+        let LayerKind::Audio(a) = &mut l.kind else { continue };
+        if a.len > 0.0 {
+            continue;
+        }
+        let Some(Some(d)) = cache.get(&a.path) else { continue };
+        let dur = d.duration();
+        a.len = dur;
+        let an = l.anim.get_or_insert_with(Default::default);
+        let [s0, e0] = an.span.unwrap_or([0.0, 0.0]);
+        let e = if e0 <= s0 { s0 + (dur - an.video_start).max(0.0) } else { e0 };
+        an.span = Some([s0, e]);
+        grow = grow.max(e);
+    }
+    grow
 }

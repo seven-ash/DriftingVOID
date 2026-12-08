@@ -10,9 +10,15 @@ pub fn parse(s: &str) -> Option<f64> {
         // a cleared field means zero
         return Some(0.0);
     }
+    // the parser recurses per bracket and sign: a long paste would run the
+    // stack out (no number field needs this much)
+    if s.len() > 256 {
+        return None;
+    }
     let mut p = Parser { s: &s, i: 0 };
     let v = p.expr()?;
-    (p.i == s.len() && v.is_finite()).then_some(v)
+    // the fields hold f32: a larger value would land as infinity
+    (p.i == s.len() && v.is_finite() && v.abs() <= f32::MAX as f64).then_some(v)
 }
 
 struct Parser<'a> {
@@ -113,6 +119,9 @@ mod tests {
         assert_eq!(parse("1,5*2"), Some(3.0));
         assert_eq!(parse("2*"), None);
         assert_eq!(parse("1/0"), None);
+        assert_eq!(parse("10^40"), None);
+        assert_eq!(parse(&format!("{}1{}", "(".repeat(5000), ")".repeat(5000))), None);
+        assert_eq!(parse(&"-".repeat(100_000)), None);
     }
 }
 

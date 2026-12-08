@@ -284,8 +284,15 @@ pub fn grabcut(img: &[[f64; 3]], w: usize, h: usize, labels: &mut [u8], iters: u
                 BG => (0.0, lambda),
                 _ => (-(bgm.p(img[i]).max(1e-300)).ln(), -(fgm.p(img[i]).max(1e-300)).ln()),
             };
-            f.add(s, i, fs_, 0.0);
-            f.add(i, t, ts, 0.0);
+            // only the difference of the two links matters to the cut: kept as
+            // one link it is never negative (densities above 1, from a flat
+            // colour, gave negative costs that the flow read as none)
+            let d = fs_ - ts;
+            if d > 0.0 {
+                f.add(s, i, d, 0.0);
+            } else if d < 0.0 {
+                f.add(i, t, -d, 0.0);
+            }
         }
         for (k, &(a, b, _)) in pairs.iter().enumerate() {
             f.add(a, b, wts[k], wts[k]);

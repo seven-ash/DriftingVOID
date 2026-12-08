@@ -27,6 +27,14 @@ pub enum Dropped {
 
 static QUEUE: Mutex<Vec<(Dropped, Option<[f32; 2]>)>> = Mutex::new(Vec::new());
 static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+/// Counts the documents opened: a download that ends after another document
+/// was opened is dropped, not placed in that one.
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A new or opened document: downloads under way are for the old one.
+pub fn new_document() {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 
 fn push(d: Dropped, at: Option<[f32; 2]>) {
     if let Ok(mut q) = QUEUE.lock() {
@@ -47,8 +55,12 @@ pub fn take() -> Vec<(Dropped, Option<[f32; 2]>)> {
 pub fn name_for(url: &str, bytes: &[u8]) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let last = path.rsplit('/').next().unwrap_or("");
-    if !url.starts_with("data:") && last.contains('.') && last.len() <= 120 {
-        return percent_decode(last);
+    if !has_scheme(url, "data:") && last.contains('.') && last.len() <= 120 {
+        // decoded, a name may hold separators again (`..%5C`): only its last part
+        let name = safe_name(&percent_decode(last));
+        if !name.is_empty() {
+            return name;
+        }
     }
     let ext = match bytes {
         [0x89, b'P', b'N', b'G', ..] => "png",
@@ -59,6 +71,19 @@ pub fn name_for(url: &str, bytes: &[u8]) -> String {
         _ => "png",
     };
     format!("image.{ext}")
+}
+
+/// A file name that stays a file name: the last part after any separator,
+/// without characters Windows refuses or a leading dot (no `.`, `..`).
+pub fn safe_name(s: &str) -> String {
+    let last = s.rsplit(['/', '\\', ':']).next().unwrap_or("");
+    let clean: String = last.chars().filter(|c| !c.is_control() && !"<>\"|?*".contains(*c)).collect();
+    clean.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).chars().take(120).collect()
+}
+
+/// Does `s` start with `scheme` (ASCII, any case)?
+fn has_scheme(s: &str, scheme: &str) -> bool {
+    s.len() >= scheme.len() && s.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
 }
 
 fn percent_decode(s: &str) -> String {
@@ -83,7 +108,10 @@ fn percent_decode(s: &str) -> String {
 
 /// The bytes of a `data:` URL (base64 or percent-encoded).
 pub fn data_url(url: &str) -> Option<Vec<u8>> {
-    let rest = url.strip_prefix("data:")?;
+    if !has_scheme(url, "data:") {
+        return None;
+    }
+    let rest = &url[5..];
     let (meta, body) = rest.split_once(',')?;
     if meta.ends_with(";base64") { base64(body) } else { Some(percent_decode(body).into_bytes()) }
 }
@@ -115,22 +143,36 @@ fn base64(s: &str) -> Option<Vec<u8>> {
 /// Is this text a link to fetch rather than words to place?
 pub fn is_url(t: &str) -> bool {
     let t = t.trim();
-    !t.contains(char::is_whitespace) && (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("data:image/"))
+    !t.contains(char::is_whitespace) && !t.contains('\0') && (has_scheme(t, "http://") || has_scheme(t, "https://") || has_scheme(t, "data:image/"))
 }
 
 /// Turns a URL into bytes: decoded at once, or downloaded on a worker thread
 /// (the result is queued like a drop).
 pub fn fetch(url: String, at: Option<[f32; 2]>) {
-    if url.starts_with("data:") {
+    // only web links and inline images: a `file:` or share link would hand
+    // the download a file of the user's own (and `download` removes what it
+    // fetched)
+    if !is_url(&url) {
+        push(Dropped::NoFetch { url, why: "not a web link".into() }, at);
+        return;
+    }
+    if has_scheme(&url, "data:") {
         match data_url(&url) {
             Some(bytes) => push(Dropped::Bytes { name: name_for(&url, &bytes), bytes, url: Some(url) }, at),
             None => push(Dropped::NoFetch { url, why: "data:".into() }, at),
         }
         return;
     }
-    std::thread::spawn(move || match download(&url) {
-        Ok(bytes) => push(Dropped::Bytes { name: name_for(&url, &bytes), bytes, url: Some(url) }, at),
-        Err(why) => push(Dropped::NoFetch { url, why }, at),
+    let epoch = EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    std::thread::spawn(move || {
+        let got = download(&url);
+        if EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return;
+        }
+        match got {
+            Ok(bytes) => push(Dropped::Bytes { name: name_for(&url, &bytes), bytes, url: Some(url) }, at),
+            Err(why) => push(Dropped::NoFetch { url, why }, at),
+        }
     });
 }
 
@@ -141,20 +183,33 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     // SAFETY: plain Win32 calls with valid buffers; COM is initialised for
     // this worker thread first (urlmon needs it).
     let hr = unsafe {
-        sys::CoInitializeEx(std::ptr::null(), 2);
-        sys::URLDownloadToCacheFileW(std::ptr::null_mut(), w.as_ptr(), file.as_mut_ptr(), file.len() as u32, 0, std::ptr::null_mut())
+        let co = sys::CoInitializeEx(std::ptr::null(), 2);
+        let hr = sys::URLDownloadToCacheFileW(std::ptr::null_mut(), w.as_ptr(), file.as_mut_ptr(), file.len() as u32, 0, std::ptr::null_mut());
+        if co >= 0 {
+            sys::CoUninitialize();
+        }
+        hr
     };
     if hr < 0 {
         return Err(format!("0x{:08X}", hr as u32));
     }
     // read into memory, then drop the cache copy: a photo is kept inside the
-    // .void, so nothing on disk needs to stay
+    // .void, so nothing on disk needs to stay. Only a copy in the internet
+    // cache is removed: whatever else the call hands back is not ours.
     let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    let path = String::from_utf16_lossy(&file[..n]);
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&path);
+    let path = std::path::PathBuf::from(std::ffi::OsString::from(String::from_utf16_lossy(&file[..n])));
+    let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    let bytes = if len > MAX_FETCH { Err(format!("{len} bytes")) } else { std::fs::read(&path).map_err(|e| e.to_string()) };
+    let in_cache = path.to_string_lossy().to_ascii_lowercase().contains("\\inetcache\\");
+    if in_cache {
+        let _ = std::fs::remove_file(&path);
+    }
     bytes
 }
+
+/// The largest download a drop or paste takes.
+#[cfg(windows)]
+const MAX_FETCH: u64 = 512 << 20;
 
 #[cfg(not(windows))]
 fn download(url: &str) -> Result<Vec<u8>, String> {
@@ -202,6 +257,7 @@ mod sys {
         pub fn ReleaseStgMedium(m: *mut StgMedium);
         pub fn OleGetClipboard(obj: *mut *mut c_void) -> i32;
         pub fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> i32;
+        pub fn CoUninitialize();
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -342,7 +398,10 @@ mod win {
                     continue;
                 }
                 let w: Vec<u16> = d[72..72 + 520].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
-                let name = String::from_utf16_lossy(&w);
+                let name = match super::safe_name(&String::from_utf16_lossy(&w)) {
+                    n if n.is_empty() => "file".to_string(),
+                    n => n,
+                };
                 // by index; some sources only answer lindex −1 (one file)
                 let got = self.get(contents, i as i32).or_else(|| if n == 1 { self.get(contents, -1) } else { None });
                 if let Some(bytes) = got.filter(|b| !b.is_empty()) {
@@ -371,7 +430,7 @@ mod win {
             if let Some(bytes) = self.get(cf("PNG"), -1) {
                 return push(Dropped::Bytes { name: "image.png".into(), bytes, url: None }, at);
             }
-            let url = self.text(cf("UniformResourceLocatorW")).or_else(|| self.text(CF_UNICODETEXT).filter(|t| super::is_url(t)));
+            let url = self.text(cf("UniformResourceLocatorW")).filter(|t| super::is_url(t)).or_else(|| self.text(CF_UNICODETEXT).filter(|t| super::is_url(t)));
             if let Some(u) = url {
                 return super::fetch(u.trim().to_string(), at);
             }
@@ -397,6 +456,9 @@ mod win {
     fn stream_bytes(s: *mut c_void) -> Option<Vec<u8>> {
         // IStream slot 3: Read(pv, cb, pcbRead); S_FALSE (1) at the end
         type Read = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
+        if s.is_null() {
+            return None;
+        }
         let mut out = Vec::new();
         let mut buf = vec![0u8; 1 << 16];
         // SAFETY: a live IStream from GetData; the buffer outlives each call
@@ -405,6 +467,10 @@ mod win {
             loop {
                 let mut n = 0u32;
                 let hr = read(s, buf.as_mut_ptr() as _, buf.len() as u32, &mut n);
+                // a failed read, or one claiming more than the buffer, is no file
+                if hr < 0 || n as usize > buf.len() || out.len() as u64 + n as u64 > super::MAX_FETCH {
+                    return None;
+                }
                 out.extend_from_slice(&buf[..n as usize]);
                 if hr != S_OK || n == 0 {
                     break;
@@ -546,6 +612,26 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only web links and inline images are fetched: a `file:` link would
+    /// hand the download a file of the user's, which it then removed.
+    #[test]
+    fn only_web_links_are_fetched() {
+        assert!(is_url("https://a.test/x.png") && is_url("HTTP://a.test/x") && is_url("DATA:image/png;base64,AA"));
+        for u in ["file:///C:/tmp/a.png", "file://host/share/a.png", "ftp://a.test/a", r"\\host\a.png", r"C:\a.png", "https://a.test/\0"] {
+            assert!(!is_url(u), "{u}");
+        }
+        assert!(data_url("DATA:image/png;base64,QQ==").is_some());
+    }
+
+    /// A name from a link or a drop stays one file name.
+    #[test]
+    fn dropped_names_stay_in_their_folder() {
+        assert_eq!(name_for("https://a.test/..%5C..%5Cevil.mp4", b""), "evil.mp4");
+        assert_eq!(name_for("https://a.test/x/%2E%2E%2Fb.png?q", b""), "b.png");
+        assert_eq!(safe_name(r"..\..\a:b.png"), "b.png");
+        assert_eq!(safe_name(".."), "");
+    }
 
     /// A % followed by non-ASCII text stays as it is (before 0.104.2 the
     /// slice between the bytes of a character panicked).

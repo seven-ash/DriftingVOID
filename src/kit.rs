@@ -338,9 +338,18 @@ pub fn dd_row_picked(ui: &Ui, drag: egui::Id, row: &Response) -> bool {
 pub fn dd_button(ui: &Ui, salt: impl egui::AsIdSalt + Clone, resp: &Response) -> i32 {
     let (popup, drag) = dd_ids(ui, salt);
     let ctx = ui.ctx();
+    // a disabled box (a locked layer's) takes no wheel and no press-and-hold:
+    // egui still reports hovering over it
+    if !ui.is_enabled() {
+        let press = drag.with("press");
+        ui.data_mut(|d| {
+            d.remove::<bool>(drag);
+            d.remove::<bool>(press);
+        });
+        return 0;
+    }
     let open = egui::Popup::is_id_open(ctx, popup);
     let dragging = ui.data(|d| d.get_temp::<bool>(drag)).unwrap_or(false);
-    // pressed on the box and dragged down out of it: the list opens under it
     // pressed on the box and dragged down out of it: the list opens under
     // it. The press is remembered here: egui lets go of a click-only widget
     // as soon as a press on it moves.

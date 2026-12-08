@@ -26,6 +26,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 const API: &str = "https://api.github.com/repos/seven-ash/DriftingVOID/releases/latest";
+/// Where this repository's release files are.
+const DOWNLOADS: &str = "https://github.com/seven-ash/DriftingVOID/releases/download/";
 
 /// A release newer than this build.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,11 +128,19 @@ pub fn parse_latest(json: &str) -> Result<Release, String> {
     let tag = v["tag_name"].as_str().ok_or("no tag")?;
     let version = tag.trim_start_matches("release-").trim_start_matches('v').to_string();
     let asset = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.ends_with("-Setup.exe")))).ok_or("no installer in the release")?;
-    let sha256 = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|d| d.len() == 64).ok_or("no checksum for the installer")?.to_lowercase();
+    let sha256 = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())).ok_or("no checksum for the installer")?.to_lowercase();
+    // the installer comes from this repository's releases, nowhere else
+    let url = asset["browser_download_url"].as_str().ok_or("no download link")?;
+    if !url.starts_with(DOWNLOADS) || url.contains("..") || url.contains(char::is_whitespace) {
+        return Err("the download link is not this program's".into());
+    }
+    // a plain file name: it is joined to the download folder
+    let name = asset["name"].as_str().unwrap_or("");
+    let name = if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !name.starts_with('.') { name } else { "DriftingVOID-Setup.exe" };
     Ok(Release {
         version,
-        url: asset["browser_download_url"].as_str().ok_or("no download link")?.to_string(),
-        name: asset["name"].as_str().unwrap_or("DriftingVOID-Setup.exe").to_string(),
+        url: url.to_string(),
+        name: name.to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
         sha256,
     })
@@ -209,7 +219,7 @@ impl Updater {
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(&r.name);
             let _ = std::fs::remove_file(&path);
-            let child = curl().args(["-o"]).arg(&path).arg(&r.url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            let child = curl().args(["--proto", "=https", "--proto-redir", "=https", "-o"]).arg(&path).arg("--").arg(&r.url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
             let mut child = match child {
                 Ok(c) => c,
                 Err(e) => return me.set(State::Failed(format!("curl: {e}"))),
@@ -247,11 +257,19 @@ impl Updater {
     /// to what went wrong, when it is gone, changed or would not start. The
     /// caller quits only on true.
     pub fn install(&self, path: &std::path::Path) -> bool {
+        // only the file this updater downloaded and checked, with its checksum;
+        // a pretend release (DV_UPDATE_FAKE) has none
         let want = match self.state() {
             State::Ready(r, p) if p == path => r.sha256,
-            _ => String::new(),
+            _ => {
+                self.set(State::Failed("no checked installer".into()));
+                return false;
+            }
         };
-        // a pretend release (DV_UPDATE_FAKE) has no checksum
+        if want.is_empty() && std::env::var_os("DV_UPDATE_FAKE").is_none() {
+            self.set(State::Failed("no checksum for the installer".into()));
+            return false;
+        }
         if !want.is_empty() {
             match sha256_file(path) {
                 Ok(h) if h == want => {}
@@ -300,12 +318,18 @@ mod tests {
     fn latest_release_from_the_api() {
         let json = r#"{"tag_name":"release-1.0.2.R","assets":[
             {"name":"DriftingVOID-1.0.2.R.zip","browser_download_url":"https://x/z","size":5,"digest":"sha256:00"},
-            {"name":"DriftingVOID-1.0.2.R-Setup.exe","browser_download_url":"https://x/s","size":1234,
+            {"name":"DriftingVOID-1.0.2.R-Setup.exe","browser_download_url":"https://github.com/seven-ash/DriftingVOID/releases/download/release-1.0.2.R/DriftingVOID-1.0.2.R-Setup.exe","size":1234,
              "digest":"sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}]}"#;
         let r = parse_latest(json).unwrap();
-        assert_eq!((r.version.as_str(), r.url.as_str(), r.size), ("1.0.2.R", "https://x/s", 1234));
+        assert_eq!((r.version.as_str(), r.url.as_str(), r.size), ("1.0.2.R", "https://github.com/seven-ash/DriftingVOID/releases/download/release-1.0.2.R/DriftingVOID-1.0.2.R-Setup.exe", 1234));
         assert_eq!(r.sha256, "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
         // no checksum: refused
         assert!(parse_latest(r#"{"tag_name":"v2","assets":[{"name":"a-Setup.exe","browser_download_url":"u","size":1}]}"#).is_err());
+        // a link elsewhere, or a name that climbs out of the folder: refused or replaced
+        let sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other = format!(r#"{{"tag_name":"v2","assets":[{{"name":"a-Setup.exe","browser_download_url":"https://evil.test/a-Setup.exe","digest":"sha256:{sum}"}}]}}"#);
+        assert!(parse_latest(&other).is_err());
+        let climb = format!(r#"{{"tag_name":"v2","assets":[{{"name":"..\\..\\x-Setup.exe","browser_download_url":"https://github.com/seven-ash/DriftingVOID/releases/download/v2/x-Setup.exe","digest":"sha256:{sum}"}}]}}"#);
+        assert_eq!(parse_latest(&climb).unwrap().name, "DriftingVOID-Setup.exe");
     }
 }

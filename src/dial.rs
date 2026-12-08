@@ -384,7 +384,8 @@ impl Widget for Dial<'_> {
                     let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
                     u = (u - resp.drag_delta().x / TICK_PX * dt * fine).clamp(lo, hi);
                 }
-                if resp.hovered() {
+                // a disabled dial (a locked layer's) still reports hovering
+                if resp.hovered() && ui.is_enabled() {
                     let n = wheel_ticks(ui, resp.id);
                     if n != 0.0 {
                         moved = true;
@@ -567,7 +568,7 @@ fn vertical_ui(d: Dial<'_>, ui: &mut Ui) -> Response {
                 let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
                 u = (u - resp.drag_delta().y / TICK_PX * dt * fine).clamp(lo, hi);
             }
-            if resp.hovered() {
+            if resp.hovered() && ui.is_enabled() {
                 let n = wheel_ticks(ui, resp.id);
                 if n != 0.0 {
                     moved = true;

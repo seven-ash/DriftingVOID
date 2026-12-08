@@ -282,14 +282,16 @@ impl PlayCache {
         if !want_new {
             return;
         }
-        let per = self.frames.values().next().map_or(0, |f| frame_bytes(f)).max(1);
-        let room = cap.saturating_sub(self.bytes) / per;
+        // a frame's size: one held, or the target's before any is (an empty
+        // cache once asked for every frame of the clip at once)
+        let per = self.frames.values().next().map_or((self.size.0 as usize).saturating_mul(self.size.1 as usize).saturating_mul(4), |f| frame_bytes(f)).max(1);
+        let room = (cap.saturating_sub(self.bytes) / per).min(MAX_LIST);
         let mut list = Vec::new();
         if mode != Mode::Off && !low {
             // from just after the playhead to the end, then from the start
             let start = if mode == Mode::Ahead { head + 1 } else { head };
             for i in (start..=last).chain(0..start.min(last + 1)) {
-                if list.len() as u64 >= room.max(1) as u64 && !self.frames.is_empty() {
+                if list.len() >= room.max(1) {
                     break;
                 }
                 if !self.frames.contains_key(&i) {
@@ -387,6 +389,9 @@ pub fn placement(doc: &Document, target: Target, size: (u32, u32)) -> Option<(Po
     Some((r.center(), r.size(), rot))
 }
 
+/// The most frames one job asks for; the next pump asks for more.
+const MAX_LIST: usize = 4096;
+
 fn frame_bytes(f: &ColorImage) -> usize {
     f.pixels.len() * 4
 }
@@ -445,11 +450,12 @@ fn keys_changed(a: &Print, b: &Print, now: &crate::doc::Layer) -> Option<[f64; 2
     if layer_print(a.index, &at_zero(&old)) != a.full {
         return None;
     }
-    let same = |t: f64, k: &(f64, u16, u64)| (k.0 - t).abs() < 1e-9;
+    // a key is its time and channels: keys of other channels can share a time
+    let same = |k: &(f64, u16, u64), x: &(f64, u16, u64)| x.1 == k.1 && (x.0 - k.0).abs() < 1e-9;
     let all: Vec<&(f64, u16, u64)> = a.keys.iter().chain(&b.keys).collect();
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for k in &all {
-        let (ka, kb) = (a.keys.iter().find(|x| same(k.0, x)), b.keys.iter().find(|x| same(k.0, x)));
+        let (ka, kb) = (a.keys.iter().find(|x| same(k, x)), b.keys.iter().find(|x| same(k, x)));
         if ka.is_some() && ka == kb {
             continue;
         }

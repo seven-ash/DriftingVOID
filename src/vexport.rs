@@ -401,7 +401,7 @@ fn run(job: &Job, pr: &Progress, total: u64) -> Result<String, String> {
             cmd.args(job.codec.audio_args());
             cmd.arg("-shortest");
         }
-        cmd.arg(&job.out).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.arg(crate::video::file_arg(&job.out)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         child = Some(no_window(&mut cmd).spawn().map_err(|e| e.to_string())?);
     }
     // The encoder's messages are read as they come (its last lines are kept):
@@ -538,6 +538,12 @@ fn run(job: &Job, pr: &Progress, total: u64) -> Result<String, String> {
     };
     for i in 0..total {
         if pr.cancel.load(Ordering::Relaxed) {
+            // the encoder goes first: the writer may be blocked on its pipe
+            // (a slow encoder, a GIF's palette pass), and joining it first
+            // waited for ever
+            if let Some(c) = child.as_mut() {
+                let _ = c.kill();
+            }
             drop(tx);
             let _ = writer.join();
             return fail(&mut child, crate::i18n::tr("취소됨").into());
@@ -547,6 +553,9 @@ fn run(job: &Job, pr: &Progress, total: u64) -> Result<String, String> {
         let mut d = pose_at(&job.doc, t, &mut feeds);
         if let Some(p) = feeds.values().find_map(|f| f.unread()) {
             let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().to_string());
+            if let Some(c) = child.as_mut() {
+                let _ = c.kill();
+            }
             drop(tx);
             let _ = writer.join();
             return fail(&mut child, crate::i18n::trf("영상 파일을 읽을 수 없음: {}", &[name]));

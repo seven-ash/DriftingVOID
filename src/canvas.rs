@@ -270,6 +270,8 @@ pub fn content_key(l: &Layer) -> u64 {
         }
         LayerKind::Text(t) => {
             (3u8, &t.text, &t.family, &t.style, t.color, t.bg, t.align as u8, t.look).hash(&mut h);
+            // drawn with a stand-in font until the scan ends
+            crate::fontdb::families().is_some().hash(&mut h);
             for v in [t.size, t.wrap, t.pos.x, t.pos.y, t.rotation] {
                 f(&mut h, v);
             }

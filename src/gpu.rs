@@ -220,7 +220,9 @@ pub struct Gpu {
     /// outline (kept so its address stays unique).
     edge_bufs: HashMap<usize, (Arc<Vec<crate::extrude::Edge>>, Arc<wgpu::Buffer>, u64)>,
     /// Full-size targets: (w, h, slot).
-    pool: HashMap<(u32, u32, usize), wgpu::Texture>,
+    /// Working targets by size and slot, with the frame each was last used:
+    /// aged out like the other caches (sizes follow the view and FX reach).
+    pool: HashMap<(u32, u32, usize), (wgpu::Texture, u64)>,
     /// Sides targets by size (multisampled colour, depth, resolved colour).
     ms_pool: HashMap<(u32, u32), (wgpu::Texture, wgpu::Texture, wgpu::Texture, u64)>,
     /// Brush layers on the canvas: their tiles in one texture each, updated tile
@@ -412,7 +414,9 @@ impl Gpu {
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("export"),
-            required_limits: wgpu::Limits { max_texture_dimension_2d: limits.max_texture_dimension_2d, ..wgpu::Limits::downlevel_defaults() },
+            // the adapter's full texture and buffer sizes: a large export's read-back
+            // is past the default 256 MiB
+            required_limits: wgpu::Limits { max_texture_dimension_2d: limits.max_texture_dimension_2d, max_buffer_size: limits.max_buffer_size, ..wgpu::Limits::downlevel_defaults() },
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
@@ -781,9 +785,9 @@ impl Gpu {
     }
 
     fn pooled(&mut self, w: u32, h: u32, slot: usize) -> wgpu::Texture {
-        self.pool
-            .entry((w, h, slot))
-            .or_insert_with(|| {
+        let g = self.frame;
+        let e = self.pool.entry((w, h, slot)).or_insert_with(|| {
+            (
                 self.device.create_texture(&wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -793,9 +797,12 @@ impl Gpu {
                     format: FMT,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
-                })
-            })
-            .clone()
+                }),
+                g,
+            )
+        });
+        e.1 = e.1.max(g);
+        e.0.clone()
     }
 
     /// As `export::render_ss`: the picture of `size` (canvas units) about
@@ -860,6 +867,11 @@ impl Gpu {
             return Err(crate::i18n::trf("GPU 한도 초과: {}×{}px", &[format!("{tw}"), format!("{th}")]));
         }
         let (fw, fh) = (big.0 / k, big.1 / k);
+        // nothing to read back, or more than one buffer holds: the CPU renders it
+        let need = ((fw as u64 * 4).div_ceil(256) * 256) * fh as u64;
+        if fw == 0 || fh == 0 || need > self.device.limits().max_buffer_size {
+            return Err(format!("{fw} × {fh} does not fit the GPU's read-back"));
+        }
         if !self.aside {
             self.frame += 1;
             let g = self.frame;
@@ -868,6 +880,7 @@ impl Gpu {
             self.flats.retain(|_, v| v.2 + 1 >= g);
             self.edge_bufs.retain(|_, v| v.2 + 1 >= g);
             self.ms_pool.retain(|_, v| v.3 + 1 >= g);
+            self.pool.retain(|_, v| v.1 + 2 >= g);
             self.flat.sweep();
         }
 
@@ -1002,6 +1015,7 @@ impl Gpu {
         self.dab_sets.retain(|_, v| v.1 + 120 >= g);
         self.edge_bufs.retain(|_, v| v.2 + 1800 >= g);
         self.ms_pool.retain(|_, v| v.3 + 30 >= g);
+        self.pool.retain(|_, v| v.1 + 30 >= g);
         self.flat.sweep();
         let t0 = std::time::Instant::now();
         let scene = crate::scene::build_view(doc, view);

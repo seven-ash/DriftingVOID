@@ -294,7 +294,14 @@ fn tile_bounds(t: &Tile) -> Option<[i32; 4]> {
 impl RasterLayer {
     /// Copies the local pixel rectangle [x0,x1)x[y0,y1) into a premultiplied buffer.
     pub fn read_region(&self, x0: i32, y0: i32, w: i32, h: i32) -> Vec<u8> {
-        let mut out = vec![0u8; (w * h * 4) as usize];
+        // sizes in usize: w · h · 4 passes i32 at about 23 000 px square. An
+        // empty or too large region gives nothing (the callers' pixmaps then
+        // refuse it)
+        if w <= 0 || h <= 0 || w as u64 * h as u64 > 400_000_000 {
+            return Vec::new();
+        }
+        let (wu, hu) = (w as usize, h as usize);
+        let mut out = vec![0u8; wu * hu * 4];
         let tx0 = x0.div_euclid(TILE);
         let ty0 = y0.div_euclid(TILE);
         let tx1 = (x0 + w - 1).div_euclid(TILE);
@@ -311,10 +318,10 @@ impl RasterLayer {
                 if sx0 >= sx1 || sy0 >= sy1 {
                     continue;
                 }
-                let n = ((sx1 - sx0) * 4) as usize;
+                let n = (sx1 - sx0) as usize * 4;
                 for y in sy0..sy1 {
                     let si = (((y - oy) * TILE + (sx0 - ox)) * 4) as usize;
-                    let di = (((y - y0) * w + (sx0 - x0)) * 4) as usize;
+                    let di = ((y - y0) as usize * wu + (sx0 - x0) as usize) * 4;
                     out[di..di + n].copy_from_slice(&t.px[si..si + n]);
                 }
             }

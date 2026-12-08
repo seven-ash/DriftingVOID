@@ -86,7 +86,7 @@ fn main() -> eframe::Result {
                 power_preference: eframe::wgpu::PowerPreference::HighPerformance,
                 device_descriptor: std::sync::Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
                     label: Some("drifting void"),
-                    required_limits: eframe::wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d, ..eframe::wgpu::Limits::default() },
+                    required_limits: eframe::wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d, max_buffer_size: adapter.limits().max_buffer_size, ..eframe::wgpu::Limits::default() },
                     ..Default::default()
                 }),
                 instance_descriptor: {

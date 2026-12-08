@@ -327,16 +327,21 @@ pub fn wall_grid(cam: &Camera, w: &Wall) -> Vec<(V3, V3, u8)> {
     let (u0, u1) = (((u0 / g).floor() - 2.0) * g, ((u1 / g).ceil() + 2.0) * g);
     let (v0, v1) = (((v0 / g).floor() - 2.0) * g, ((v1 / g).ceil() + 2.0) * g);
     let mut out = Vec::new();
-    let weight = |x: f64| if ((x / g).round() as i64).rem_euclid(5) == 0 { 2 } else { 1 };
-    let mut u = u0;
-    while u <= u1 + g * 1e-6 {
-        out.push((f.point([u, v0]), f.point([u, v1]), weight(u)));
-        u += g;
+    // counted steps, not a sum: far out on a wall seen edge-on, `u + g` can
+    // equal `u` and a summing loop never ended
+    let steps = |a: f64, b: f64| ((b - a) / g).round();
+    let (nu, nv) = (steps(u0, u1), steps(v0, v1));
+    if !(g.is_finite() && g > 0.0 && nu.is_finite() && nv.is_finite()) || nu > 1000.0 || nv > 1000.0 {
+        return Vec::new();
     }
-    let mut v = v0;
-    while v <= v1 + g * 1e-6 {
+    let weight = |x: f64| if ((x / g).round() as i64).rem_euclid(5) == 0 { 2 } else { 1 };
+    for i in 0..=nu as i64 {
+        let u = u0 + i as f64 * g;
+        out.push((f.point([u, v0]), f.point([u, v1]), weight(u)));
+    }
+    for i in 0..=nv as i64 {
+        let v = v0 + i as f64 * g;
         out.push((f.point([u0, v]), f.point([u1, v]), weight(v)));
-        v += g;
     }
     out
 }
@@ -580,6 +585,11 @@ pub fn follow_photos(doc: &mut crate::doc::Document) {
         if cur == f.last {
             continue;
         }
+        // a photo at no size (a cleared scale field on the way to a new value)
+        // would fold the space into one point for good: wait for a real one
+        if !cur.iter().all(|v| v.is_finite()) || cur[2] <= 1e-6 {
+            continue;
+        }
         let [lx, ly, ls, lr] = f.last;
         let k = cur[2] / ls.max(1e-6);
         let th = cur[3] - lr;
@@ -600,6 +610,11 @@ pub fn follow_photos(doc: &mut crate::doc::Document) {
         sp.mask = sp.mask.map(map_rect);
         for w in &mut sp.walls {
             w.corners = w.corners.map(map);
+        }
+        // the reference and the tape are drawn on the photo too
+        for r in sp.ref_line.iter_mut().chain(sp.tape.iter_mut()) {
+            r.a = map(r.a);
+            r.b = map(r.b);
         }
         sp.follow = Some(SpaceFollow { layer: f.layer, last: cur });
         sp.roll += th;
@@ -941,7 +956,13 @@ fn solve_now(space: &Space) -> Result<Camera, String> {
     // orthonormal basis from the first two known axes
     let (p, q) = (usable[0], usable[1]);
     let c1 = d[p].unwrap();
-    let c2 = normalize(sub(d[q].unwrap(), scale(c1, dot(d[q].unwrap(), c1))));
+    // two axes whose lines meet in the same direction give no second axis:
+    // the camera made from them would be flat (a rotation of rank 1)
+    let rest = sub(d[q].unwrap(), scale(c1, dot(d[q].unwrap(), c1)));
+    if !(norm(rest) > 1e-3) {
+        return Err(crate::i18n::tr("카메라 계산 불가 · 선 배치 확인").into());
+    }
+    let c2 = normalize(rest);
     let mut cols = [[0.0; 3]; 3];
     cols[p] = c1;
     cols[q] = c2;
