@@ -2862,6 +2862,24 @@ impl App {
                     a.drag = Some(Drag::Size { anchor: at, start, x0: at.x });
                 }),
             ),
+            (
+                "line width, right click",
+                Box::new(move |a: &mut App| {
+                    a.set_tool(Tool::Line);
+                    a.select_only(Some(line));
+                    let start = a.s.shape_width;
+                    a.drag = Some(Drag::Size { anchor: at, start, x0: at.x });
+                }),
+            ),
+            (
+                "line width, window loses focus",
+                Box::new(move |a: &mut App| {
+                    a.set_tool(Tool::Line);
+                    a.select_only(Some(line));
+                    let start = a.s.shape_width;
+                    a.drag = Some(Drag::Size { anchor: at, start, x0: at.x });
+                }),
+            ),
             ("line end", started(|| Drag::ShapePt { id: 0, which: 1 }, Some(line))),
             ("text width", started(|| Drag::TextWrap { id: 0 }, Some(text))),
             ("space mask", space(|a| a.space_mask_draw = true)),
@@ -2886,7 +2904,13 @@ impl App {
             }
             let moved = look(self) != before;
             let size = self.s.shape_width;
-            self.cancel_drag();
+            match name {
+                "line width, right click" => {
+                    self.size_drag_off();
+                }
+                "line width, window loses focus" => self.focus_lost(at, none),
+                _ => self.cancel_drag(),
+            }
             self.commit_if_idle(false);
             let back = look(self) == before && self.undo.len() == steps && self.modified == was_modified;
             let size = if name.starts_with("line width") { format!(", tool size {size:.1} back to {:.1}", self.s.shape_width) } else { String::new() };
@@ -6404,6 +6428,26 @@ impl App {
         }
     }
 
+    /// The window lost focus (Alt+Tab, Ctrl+Esc) mid-drag: the release never
+    /// comes. A drag ends where it is (a stroke is kept), but a size drag is
+    /// given up: its size only shows while dragging (Ash, 12-21). Fingers
+    /// on the screen are forgotten, or the mouse stayed ignored.
+    fn focus_lost(&mut self, at: Pos2, mods: Modifiers) {
+        self.touches.clear();
+        if !self.size_drag_off() && self.drag.is_some() {
+            self.pointer_up(at, mods);
+        }
+    }
+
+    /// Gives up a size drag, if one is under way.
+    fn size_drag_off(&mut self) -> bool {
+        let on = matches!(self.drag, Some(Drag::Size { .. }));
+        if on {
+            self.cancel_drag();
+        }
+        on
+    }
+
     fn pointer_down(&mut self, sp: Pos2, pressure: f32, mods: Modifiers, space: bool) {
         // a change still settling (a dial just turned) is a step before this
         // drag, not part of it: giving the drag up goes back to here
@@ -8561,11 +8605,8 @@ impl App {
         // The drag ends where it is (a stroke is kept), and fingers on the
         // screen are forgotten, or the mouse stayed ignored
         if blurred {
-            self.touches.clear();
-            if self.drag.is_some() {
-                let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(self.last_screen);
-                self.pointer_up(at, mods);
-            }
+            let at = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(self.last_screen);
+            self.focus_lost(at, mods);
         }
         let space = self.space_held;
         let over = |p: Pos2| rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == canvas_layer);
@@ -8656,6 +8697,9 @@ impl App {
                 },
                 // scissors: right-click puts an anchor (starts an outline, or
                 // closes it on the first anchor); also while tracing with a drag
+                // a right click gives a size drag up (as G/R/S): Ctrl+Esc never
+                // comes, Windows takes it for the Start menu
+                egui::Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. } if self.size_drag_off() => {}
                 egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, modifiers }
                     if over(*pos) && self.drag.as_ref().is_none_or(|d| matches!(d, Drag::Scissor { .. })) && self.scissor_target().is_some() =>
                 {
