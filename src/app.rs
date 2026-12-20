@@ -8977,7 +8977,7 @@ impl App {
                 }
             }
         }
-        if k(cs, Key::C) {
+        if k(cs, Key::C) || ctx.input_mut(shift_copy) {
             self.quick_copy();
         }
         if k(cmd, Key::D) {
@@ -13415,6 +13415,18 @@ fn snap_angle(a: f32, start: f32, mods: Modifiers) -> f32 {
     }
 }
 
+/// Ctrl+Shift+C, which egui hands over as a copy event (it takes Ctrl+C with
+/// any other keys held as copying, and the key itself never comes): taken
+/// out of the input, so nothing else copies on it too.
+fn shift_copy(i: &mut egui::InputState) -> bool {
+    if !(i.modifiers.command && i.modifiers.shift) {
+        return false;
+    }
+    let n = i.events.len();
+    i.events.retain(|e| !matches!(e, egui::Event::Copy));
+    i.events.len() != n
+}
+
 /// Where something dragged in the layer list would land.
 struct ListDrop {
     /// Index in `Document::layers` it goes to (as they are now).
@@ -15130,6 +15142,24 @@ fn copy_style(b: &LayerKind, a: &LayerKind, l: &mut LayerKind) {
 #[cfg(test)]
 mod list_tests {
     use super::*;
+
+    /// What egui makes of Ctrl+Shift+C reaches the copy command; a plain
+    /// Ctrl+C does not.
+    #[test]
+    fn ctrl_shift_c_is_seen() {
+        let ctx = egui::Context::default();
+        let frame = |mods: Modifiers| {
+            // (the held keys come as an event of their own before the copy)
+            ctx.begin_pass(egui::RawInput { events: vec![egui::Event::ModifiersChanged(mods), egui::Event::Copy], ..Default::default() });
+            let got = ctx.input_mut(shift_copy);
+            let left = ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Copy)).count());
+            ctx.end_pass().drop_without_applying_deltas();
+            (got, left)
+        };
+        assert_eq!(frame(Modifiers::COMMAND | Modifiers::SHIFT), (true, 0), "taken, and taken out");
+        assert_eq!(frame(Modifiers::COMMAND), (false, 1), "a plain copy is left for others");
+        assert_eq!(frame(Modifiers::SHIFT), (false, 1));
+    }
 
     /// Where a drop in the list lands at a group's edges: layers o, a, b, t
     /// bottom first, a and b in a group; rows 30 high, 2 apart.
