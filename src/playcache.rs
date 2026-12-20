@@ -505,6 +505,8 @@ fn fingerprints(doc: &Document) -> (HashMap<LayerId, Print>, u64) {
     json(&doc.spaces).hash(&mut g);
     json(&doc.cameras).hash(&mut g);
     json(&doc.export_frame).hash(&mut g);
+    // (a group's name and fold show in no frame)
+    doc.groups.iter().for_each(|x| (x.id, x.visible).hash(&mut g));
     (out, g.finish())
 }
 
@@ -528,7 +530,7 @@ fn layer_print(i: usize, l: &crate::doc::Layer) -> u64 {
         LayerKind::Raster(r) => (r.blend as u8).hash(&mut h),
         _ => {}
     }
-    (l.opacity.to_bits(), l.visible, l.mask_of, l.mask_invert).hash(&mut h);
+    (l.opacity.to_bits(), l.visible, l.mask_of, l.mask_invert, l.group).hash(&mut h);
     json(&l.anim).hash(&mut h);
     json(&l.place).hash(&mut h);
     json(&l.mask_anchor).hash(&mut h);

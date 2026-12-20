@@ -45,7 +45,9 @@ the glass panels, playback and every export.
 
 ## FX layers
 
-- An FX layer filters what is below it in the list.
+- An FX layer filters what is below it in the list. In a layer group it
+  filters only the group's layers below it: the group's layers up to its
+  topmost FX layer are drawn on their own (`Draw::Own` in `src/scene.rs`).
 - The renderer draws those layers again on their own, at a scale that
   suits the filter, then runs the filter's passes (`fs_fx`). It resamples
   the result to the target and writes it back by blend mode, opacity and

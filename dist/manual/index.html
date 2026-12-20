@@ -563,7 +563,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
     <li><i>3</i><span><strong>현재 색</strong> 누르면 팔레트</span></li>
     <li><i>4</i><span><strong>캔버스</strong> 끝이 없고, 사진은 원본 해상도로 놓입니다</span></li>
     <li><i>5</i><span><strong>도구 · 선택한 항목</strong> 지금 도구의 설정과 고른 레이어의 속성</span></li>
-    <li><i>6</i><span><strong>레이어</strong> 위로, 아래로, 복제, 삭제, FX 레이어 추가 단추. 끌어서 순서 바꾸기, 두 번 눌러 이름 바꾸기</span></li>
+    <li><i>6</i><span><strong>레이어</strong> 위로, 아래로, 복제, 삭제, 그룹, FX 레이어 추가 단추. 끌어서 순서 바꾸기, 두 번 눌러 이름 바꾸기</span></li>
     <li><i>7</i><span><strong>상태 줄</strong> 배율, 좌표, 방금 한 일</span></li>
   </ul>
 
@@ -733,6 +733,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
   <h3>복제, 삭제, 비우기</h3>
   <table>
     <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>복제</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></td><td>고른 레이어를 그룹으로 묶기 · 풀기</td></tr>
     <tr><td><kbd>Backspace</kbd></td><td>고른 레이어 <strong>삭제</strong></td></tr>
     <tr><td><kbd>Delete</kbd></td><td>고른 브러시·펜 레이어와 마스크를 <strong>비우기</strong> (레이어는 남김)</td></tr>
     <tr><td>획이나 픽셀 일부를 고른 경우</td><td>두 키 모두 고른 부분만 지웁니다</td></tr>
@@ -751,7 +752,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
   <div class="side">
     <div>
       <h3>만들기와 칠하기</h3>
-      <p>레이어 줄이나 속성 카드의 <span class="ui">마스크</span>를 누르면 그 레이어 밑에 마스크 레이어가 생깁니다. 마스크를 고른 채:</p>
+      <p>레이어 줄이나 속성 카드의 <span class="ui">마스크</span>를 누르면 그 레이어 밑에 마스크 레이어가 생기고, 목록에서 늘 함께 움직입니다. 마스크를 고른 채:</p>
       <ul>
         <li>브러시, 펜, 사각형으로 칠한 곳이 가려집니다. 가려진 곳은 캔버스에 붉게 보입니다.</li>
         <li>지우개는 되살립니다. <kbd>Alt</kbd>를 누르고 사각형을 그려도 되살립니다.</li>
@@ -802,6 +803,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
     <li>카드의 <span class="ui">필터</span>에서 효과를 고르고 값을 다이얼로 정합니다. 값마다 타임라인 키를 넣을 수 있습니다.</li>
     <li><span class="ui">혼합</span>은 처음에 <span class="ui">복사</span>(아래 그림을 필터 결과로 바꿈)입니다. 다른 모드로 섞을 수도 있습니다.</li>
     <li>FX 레이어에도 마스크를 달아 일부에만 걸 수 있습니다. 레이어 순서를 바꾸면 걸리는 범위가 바뀝니다.</li>
+    <li>그룹 안에 두면 그 그룹에서 아래에 있는 레이어에만 걸립니다.</li>
   </ol>
 
   <h3>필터</h3>
@@ -1186,7 +1188,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
     <li><i>3</i><span><strong>Current colour</strong> click for the palette</span></li>
     <li><i>4</i><span><strong>Canvas</strong> endless; photos keep their full resolution</span></li>
     <li><i>5</i><span><strong>Tool · Selection</strong> the tool's settings and the selected layer's properties</span></li>
-    <li><i>6</i><span><strong>Layers</strong> buttons for up, down, duplicate, delete and add FX layer; drag to reorder, double-click to rename</span></li>
+    <li><i>6</i><span><strong>Layers</strong> buttons for up, down, duplicate, delete, group and add FX layer; drag to reorder, double-click to rename</span></li>
     <li><i>7</i><span><strong>Status bar</strong> zoom, position, what just happened</span></li>
   </ul>
 
@@ -1356,6 +1358,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
   <h3>Duplicate, delete, empty</h3>
   <table>
     <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></td><td>Group the selected layers · ungroup</td></tr>
     <tr><td><kbd>Backspace</kbd></td><td><strong>Delete</strong> the selected layers</td></tr>
     <tr><td><kbd>Delete</kbd></td><td><strong>Empty</strong> the selected brush and pen layers and masks (the layers stay)</td></tr>
     <tr><td>With some strokes or pixels selected</td><td>Both keys erase only the selected part</td></tr>
@@ -1374,7 +1377,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
   <div class="side">
     <div>
       <h3>Making and painting</h3>
-      <p><span class="ui">Mask</span> on a layer row or the property card adds a mask layer under that layer. With the mask selected:</p>
+      <p><span class="ui">Mask</span> on a layer row or the property card adds a mask layer under that layer, which moves with it in the list. With the mask selected:</p>
       <ul>
         <li>What you paint with the brush, pen or rectangle is hidden; hidden parts show red on the canvas.</li>
         <li>The eraser brings it back, as does a rectangle drawn with <kbd>Alt</kbd>.</li>
@@ -1425,6 +1428,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
     <li>Pick the effect in <span class="ui">Filter</span> and set its values on the dials. Each value can be keyed on the timeline.</li>
     <li><span class="ui">Blend</span> starts as <span class="ui">Copy</span> (the picture below is replaced by the filtered result); other modes mix it in.</li>
     <li>An FX layer can have a mask to filter only part of the picture. Moving it in the list changes what it covers.</li>
+    <li>In a group, it filters only the layers below it in that group.</li>
   </ol>
 
   <h3>Filters</h3>
@@ -1809,7 +1813,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
     <li><i>3</i><span><strong>現在の色</strong> 押すとパレット</span></li>
     <li><i>4</i><span><strong>キャンバス</strong> 果てがなく、写真は元の解像度で置かれます</span></li>
     <li><i>5</i><span><strong>ツール · 選択中の項目</strong> いまのツールの設定と、選んだレイヤーのプロパティ</span></li>
-    <li><i>6</i><span><strong>レイヤー</strong> 上へ、下へ、複製、削除、FX レイヤーを追加のボタン。ドラッグで並べ替え、ダブルクリックで名前の変更</span></li>
+    <li><i>6</i><span><strong>レイヤー</strong> 上へ、下へ、複製、削除、グループ、FX レイヤーを追加のボタン。ドラッグで並べ替え、ダブルクリックで名前の変更</span></li>
     <li><i>7</i><span><strong>ステータスバー</strong> 倍率、座標、直前の操作</span></li>
   </ul>
 
@@ -1979,6 +1983,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
   <h3>複製、削除、空にする</h3>
   <table>
     <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>複製</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></td><td>選んだレイヤーをグループ化 · 解除</td></tr>
     <tr><td><kbd>Backspace</kbd></td><td>選んだレイヤーを<strong>削除</strong></td></tr>
     <tr><td><kbd>Delete</kbd></td><td>選んだブラシ・ペンレイヤーとマスクを<strong>空にする</strong> (レイヤーは残る)</td></tr>
     <tr><td>ストロークやピクセルの一部を選んだとき</td><td>どちらのキーも選んだ部分だけを消します</td></tr>
@@ -1997,7 +2002,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
   <div class="side">
     <div>
       <h3>作成と塗り</h3>
-      <p>レイヤーの行やプロパティカードの<span class="ui">マスク</span>を押すと、そのレイヤーの下にマスクレイヤーができます。マスクを選んだまま:</p>
+      <p>レイヤーの行やプロパティカードの<span class="ui">マスク</span>を押すと、そのレイヤーの下にマスクレイヤーができ、リストではいつも一緒に動きます。マスクを選んだまま:</p>
       <ul>
         <li>ブラシ、ペン、四角形で塗ったところが隠れます。隠れた部分はキャンバスで赤く見えます。</li>
         <li>消しゴムで元に戻ります。<kbd>Alt</kbd> を押して四角形を描いても戻ります。</li>
@@ -2047,7 +2052,7 @@ html[data-lang="ja"] main.book[lang="ja"] { display: grid; }
     <li>レイヤーカードのきらめきボタン、または<span class="ui">編集</span> › <span class="ui">FX レイヤーを追加</span>。選んだレイヤーの上にできます。</li>
     <li>カードの<span class="ui">フィルター</span>で効果を選び、値をダイヤルで決めます。値ごとにタイムラインのキーを打てます。</li>
     <li><span class="ui">合成</span>は最初<span class="ui">コピー</span>(下の絵をフィルターの結果に置き換え)です。ほかのモードで混ぜることもできます。</li>
-    <li>FX レイヤーにもマスクを付けて、一部にだけかけられます。レイヤーの順番を変えると、かかる範囲が変わります。</li>
+    <li>マスクを付けると一部にだけ、グループの中ではそのグループの下のレイヤーだけにかかります。</li>
   </ol>
 
   <h3>フィルター</h3>

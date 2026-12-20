@@ -35,7 +35,8 @@ and Japanese.
 - **FX layers.** Filters on the layers below: blur, motion blur, unsharp mask,
   levels, curves with per-side tangents, hue/saturation, gradient map,
   channel to alpha, grain, vignette, colour fringes, pixelate, halftone,
-  glow and more; every value can be keyed.
+  glow and more; every value can be keyed. In a layer group they filter
+  only that group.
 - **3D spaces.** Match a photo's perspective from its vanishing lines, then
   place layers on its floor and walls, with a 3D workspace (Tab) and
   Blender-style G/R/S.

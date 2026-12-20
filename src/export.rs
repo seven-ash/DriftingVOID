@@ -188,6 +188,11 @@ fn draw_item(out: &mut Pixmap, d: &Draw, b: &Band) -> Result<(), String> {
         Draw::Projected(p) => draw_projected(out, p, b),
         // FX layers: GPU only (this path is a test reference)
         Draw::Fx { .. } => {}
+        Draw::Own(items) => {
+            for it in items {
+                draw_item(out, &it.draw, b)?;
+            }
+        }
         Draw::Blend(layer, mode) => {
             let mut pm = b.blank()?;
             draw_layer(&mut pm, layer, b.base, b.cull, b.scale);
@@ -706,7 +711,7 @@ fn draw_brushed(pm: &mut Pixmap, r: &crate::raster::RasterLayer, base: Transform
     let Some(mut own) = Pixmap::new(w, h) else { return };
     let to_own = base.post_translate(-x0, -y0);
     let pixels = crate::raster::RasterLayer { offset: r.offset, tiles: r.tiles.clone(), blend: r.blend, ..Default::default() };
-    let flat = Layer { id: 0, name: String::new(), visible: true, locked: false, opacity: 1.0, kind: LayerKind::Raster(pixels), place: None, anim: None, mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0 };
+    let flat = Layer { id: 0, name: String::new(), visible: true, locked: false, opacity: 1.0, kind: LayerKind::Raster(pixels), place: None, anim: None, mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0, group: None };
     draw_layer(&mut own, &flat, to_own, region, scale);
     let (off, map) = (r.offset, |p: egui::Pos2| {
         let mut pt = [tiny_skia::Point::from_xy(p.x, p.y)];

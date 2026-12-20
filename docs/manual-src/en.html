@@ -105,7 +105,7 @@
     <li><i>3</i><span><strong>Current colour</strong> click for the palette</span></li>
     <li><i>4</i><span><strong>Canvas</strong> endless; photos keep their full resolution</span></li>
     <li><i>5</i><span><strong>Tool · Selection</strong> the tool's settings and the selected layer's properties</span></li>
-    <li><i>6</i><span><strong>Layers</strong> buttons for up, down, duplicate, delete and add FX layer; drag to reorder, double-click to rename</span></li>
+    <li><i>6</i><span><strong>Layers</strong> buttons for up, down, duplicate, delete, group and add FX layer; drag to reorder, double-click to rename</span></li>
     <li><i>7</i><span><strong>Status bar</strong> zoom, position, what just happened</span></li>
   </ul>
 
@@ -275,6 +275,7 @@
   <h3>Duplicate, delete, empty</h3>
   <table>
     <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></td><td>Group the selected layers · ungroup</td></tr>
     <tr><td><kbd>Backspace</kbd></td><td><strong>Delete</strong> the selected layers</td></tr>
     <tr><td><kbd>Delete</kbd></td><td><strong>Empty</strong> the selected brush and pen layers and masks (the layers stay)</td></tr>
     <tr><td>With some strokes or pixels selected</td><td>Both keys erase only the selected part</td></tr>
@@ -293,7 +294,7 @@
   <div class="side">
     <div>
       <h3>Making and painting</h3>
-      <p><span class="ui">Mask</span> on a layer row or the property card adds a mask layer under that layer. With the mask selected:</p>
+      <p><span class="ui">Mask</span> on a layer row or the property card adds a mask layer under that layer, which moves with it in the list. With the mask selected:</p>
       <ul>
         <li>What you paint with the brush, pen or rectangle is hidden; hidden parts show red on the canvas.</li>
         <li>The eraser brings it back, as does a rectangle drawn with <kbd>Alt</kbd>.</li>
@@ -344,6 +345,7 @@
     <li>Pick the effect in <span class="ui">Filter</span> and set its values on the dials. Each value can be keyed on the timeline.</li>
     <li><span class="ui">Blend</span> starts as <span class="ui">Copy</span> (the picture below is replaced by the filtered result); other modes mix it in.</li>
     <li>An FX layer can have a mask to filter only part of the picture. Moving it in the list changes what it covers.</li>
+    <li>In a group, it filters only the layers below it in that group.</li>
   </ol>
 
   <h3>Filters</h3>

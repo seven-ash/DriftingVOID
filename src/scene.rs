@@ -47,6 +47,10 @@ pub enum Draw {
     /// radians about its centre (the filmed region, else the export frame,
     /// else the content's bounds); `tick`: the frame number (moving grain).
     Fx { fx: FxLayer, opacity: f32, mask: Option<(Layer, Option<MaskMap>)>, frame: Rect, turn: f32, tick: i64 },
+    /// The layers of a group up to its topmost FX layer, drawn on their own and
+    /// then put down, so those FX layers see nothing from outside the group
+    /// (the group's layers above them follow as ordinary items).
+    Own(Vec<Item>),
 }
 
 #[derive(Clone)]
@@ -78,25 +82,40 @@ pub fn build_view(doc: &Document, view: Option<&ViewCam>) -> Scene {
         Some(v) => std::iter::once((v.space, v.cam.clone())).collect(),
         None => crate::persp::cameras(&doc.spaces),
     };
-    let mut items = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    // the group being built: its id, its first item, and past its last FX item
+    let mut run: Option<(u64, usize, usize)> = None;
+    let close = |items: &mut Vec<Item>, run: Option<(u64, usize, usize)>| {
+        if let Some((_, from, to)) = run.filter(|(_, from, to)| to > from) {
+            let own = Item { bounds: Rect::EVERYTHING, draw: Draw::Own(items.drain(from..to).collect()) };
+            items.insert(from, own);
+        }
+    };
     // only FX layers use it (without an export frame it measures every layer)
     let (frame, turn) = if doc.has_fx() { film_frame(doc) } else { (Rect::ZERO, 0.0) };
     let tick = (doc.timeline.time * doc.timeline.fps + 1e-6).floor() as i64;
-    for layer in doc.draw_order(&cams).into_iter().filter(|l| l.visible && l.opacity > 0.0) {
+    for layer in doc.draw_order(&cams).into_iter().filter(|l| doc.shows(l) && l.opacity > 0.0) {
         if layer.mask_of.is_some() {
             continue;
         }
         if view.is_some_and(|v| layer.place.as_ref().is_none_or(|pl| pl.space != v.space)) {
             continue;
         }
+        if run.map(|r| r.0) != layer.group {
+            close(&mut items, run.take());
+            run = layer.group.map(|g| (g, items.len(), items.len()));
+        }
         let timed = crate::anim::layer_at_time(doc, layer).unwrap_or_else(|| layer.clone());
-        // a filter of the whole picture so far (never in a space)
+        // a filter of the picture so far, or of its group's (never in a space)
         if let LayerKind::Fx(fx) = &timed.kind {
             if fx.is_noop() && fx.blend.is_none() {
                 continue;
             }
             let mask = crate::export::mask_for(doc, timed.id).map(|m| (m.clone(), crate::export::mask_map(doc, m)));
             items.push(Item { bounds: Rect::EVERYTHING, draw: Draw::Fx { fx: fx.clone(), opacity: timed.opacity, mask, frame, turn, tick } });
+            if let Some(r) = run.as_mut() {
+                r.2 = items.len();
+            }
             continue;
         }
         let Some(bounds) = timed.shown_bounds(&cams) else { continue };
@@ -107,6 +126,7 @@ pub fn build_view(doc: &Document, view: Option<&ViewCam>) -> Scene {
         };
         items.push(Item { bounds, draw });
     }
+    close(&mut items, run);
     Scene { items }
 }
 

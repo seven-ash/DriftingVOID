@@ -1115,6 +1115,26 @@ pub struct Layer {
     /// (the anchor is the photo), so they follow it through any move, turn
     /// or resize without being resampled.
     pub mask_res: f32,
+    /// The layer group it is in (`Document::groups`). A layer in a 3D space is
+    /// in none; a mask is where its layer is.
+    pub group: Option<u64>,
+}
+
+/// A folder of layers in the list. An FX layer in one filters only the group's
+/// layers under it; otherwise the layers draw as they would without it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    /// Its rows show in the list.
+    #[serde(default = "yes")]
+    pub open: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Layer {
@@ -1244,6 +1264,8 @@ pub struct Document {
     /// Perspective-matched 3D spaces (notes/SPACES.md).
     pub spaces: Vec<crate::persp::Space>,
     pub timeline: crate::anim::Timeline,
+    /// Layer groups; their layers are next to each other in `layers` (`tidy`).
+    pub groups: Vec<Group>,
     /// Canvas cameras (regions over time).
     pub cameras: Vec<crate::anim::CanvasCam>,
     /// The region being filmed (vignette and colour fringes centre on it);
@@ -1318,10 +1340,11 @@ impl Document {
         self.layers.iter_mut().find(|l| l.id == id)
     }
 
-    /// Inserts above `above` (or at the top) and returns the new id.
+    /// Inserts above `above`, into its group (or at the top), and returns the
+    /// new id.
     pub fn insert(&mut self, name: String, kind: LayerKind, above: Option<LayerId>) -> LayerId {
         let id = self.new_id();
-        let layer = Layer { id, name, visible: true, locked: false, opacity: 1.0, kind, place: None, anim: None, mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0 };
+        let layer = Layer { id, name, visible: true, locked: false, opacity: 1.0, kind, place: None, anim: None, mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0, group: above.and_then(|a| self.get(a)).and_then(|a| a.group) };
         let idx = above.and_then(|a| self.index_of(a)).map(|i| i + 1).unwrap_or(self.layers.len());
         self.layers.insert(idx, layer);
         id
@@ -1332,11 +1355,166 @@ impl Document {
     /// Is there an FX layer that shows? Only the GPU renderer draws them, so
     /// a picture made on the CPU would lack them (exports refuse instead).
     pub fn has_fx(&self) -> bool {
-        self.layers.iter().any(|l| l.visible && l.opacity > 0.0 && matches!(l.kind, LayerKind::Fx(_)))
+        self.layers.iter().any(|l| self.shows(l) && l.opacity > 0.0 && matches!(l.kind, LayerKind::Fx(_)))
     }
 
     pub fn alive(&self, l: &Layer) -> bool {
         !self.timeline.on || l.anim.as_ref().is_none_or(|a| a.alive(self.timeline.time))
+    }
+
+    /// Switched on, and so is its group.
+    pub fn shows(&self, l: &Layer) -> bool {
+        l.visible && l.group.is_none_or(|g| self.groups.iter().find(|x| x.id == g).is_none_or(|x| x.visible))
+    }
+
+    /// Puts the list in order: a mask is just under its layer (and in its
+    /// group), a group's layers are together where its topmost one is, a
+    /// layer in a 3D space is in no group, and a group without layers goes.
+    pub fn tidy(&mut self) {
+        let known: std::collections::HashSet<u64> = self.groups.iter().map(|g| g.id).collect();
+        for l in &mut self.layers {
+            if l.place.is_some() || l.group.is_some_and(|g| !known.contains(&g)) {
+                l.group = None;
+            }
+        }
+        // a mask goes by its layer; one whose layer is missing stays a row of its own
+        let owners: HashMap<LayerId, Option<u64>> = self.layers.iter().filter(|l| l.mask_of.is_none()).map(|l| (l.id, l.group)).collect();
+        let mut masks: HashMap<LayerId, Vec<usize>> = HashMap::new();
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            if let Some((o, g)) = l.mask_of.and_then(|o| owners.get(&o).map(|g| (o, *g))) {
+                l.group = g;
+                masks.entry(o).or_default().push(i);
+            }
+        }
+        let held = |l: &Layer| l.mask_of.is_some_and(|o| owners.contains_key(&o));
+        // top to bottom: a layer, then its masks; a group whole at its first layer
+        let mut order: Vec<usize> = Vec::with_capacity(self.layers.len());
+        let mut done: Vec<u64> = Vec::new();
+        let rows: Vec<usize> = (0..self.layers.len()).rev().filter(|i| !held(&self.layers[*i])).collect();
+        let put = |i: usize, order: &mut Vec<usize>| {
+            order.push(i);
+            order.extend(masks.get(&self.layers[i].id).into_iter().flatten().rev());
+        };
+        for &i in &rows {
+            match self.layers[i].group {
+                None => put(i, &mut order),
+                Some(g) if done.contains(&g) => {}
+                Some(g) => {
+                    done.push(g);
+                    rows.iter().filter(|j| self.layers[**j].group == Some(g)).for_each(|j| put(*j, &mut order));
+                }
+            }
+        }
+        order.reverse();
+        self.groups.retain(|g| done.contains(&g.id));
+        if order.iter().enumerate().any(|(k, i)| k != *i) {
+            let mut old: Vec<Option<Layer>> = std::mem::take(&mut self.layers).into_iter().map(Some).collect();
+            self.layers = order.into_iter().filter_map(|i| old[i].take()).collect();
+        }
+    }
+
+    /// The layers of a group, bottom first, without their masks.
+    pub fn members(&self, g: u64) -> Vec<LayerId> {
+        self.layers.iter().filter(|l| l.group == Some(g) && l.mask_of.is_none()).map(|l| l.id).collect()
+    }
+
+    /// Puts layers into a new group where the topmost of them is. Layers in a
+    /// 3D space stay out of it; None when no other is given.
+    pub fn group_layers(&mut self, ids: &[LayerId], name: String) -> Option<u64> {
+        let ids: Vec<LayerId> = self.layers.iter().filter(|l| ids.contains(&l.id)).map(|l| l.mask_of.unwrap_or(l.id)).collect();
+        if !self.layers.iter().any(|l| ids.contains(&l.id) && l.place.is_none()) {
+            return None;
+        }
+        let g = self.new_id();
+        self.groups.push(Group { id: g, name, visible: true, open: true });
+        for l in self.layers.iter_mut().filter(|l| ids.contains(&l.id) && l.place.is_none()) {
+            l.group = Some(g);
+        }
+        self.tidy();
+        Some(g)
+    }
+
+    /// Takes a group apart; its layers stay where they are.
+    pub fn ungroup(&mut self, g: u64) {
+        self.layers.iter_mut().filter(|l| l.group == Some(g)).for_each(|l| l.group = None);
+        self.groups.retain(|x| x.id != g);
+    }
+
+    /// Moves a layer (its masks with it) to just above what is at index `at`
+    /// - 1 now, into `group`.
+    pub fn move_layer(&mut self, id: LayerId, at: usize, group: Option<u64>) {
+        let Some(from) = self.index_of(id) else { return };
+        let mut l = self.layers.remove(from);
+        l.group = group;
+        let to = if at > from { at - 1 } else { at };
+        self.layers.insert(to.min(self.layers.len()), l);
+        self.tidy();
+    }
+
+    /// Moves a whole group to index `at` (as it counts now), past the group
+    /// that is there when `at` is inside one.
+    pub fn move_group(&mut self, g: u64, at: usize) {
+        let at = at.min(self.layers.len());
+        let mut to = self.layers[..at].iter().filter(|l| l.group != Some(g)).count();
+        let (block, mut rest): (Vec<Layer>, Vec<Layer>) = std::mem::take(&mut self.layers).into_iter().partition(|l| l.group == Some(g));
+        // between two layers of another group: to its nearer end
+        if let (Some(a), Some(b)) = (to.checked_sub(1).and_then(|i| rest.get(i)), rest.get(to)) {
+            if a.group.is_some() && a.group == b.group {
+                let h = a.group;
+                let lo = rest.iter().position(|l| l.group == h).unwrap_or(to);
+                let hi = rest.iter().rposition(|l| l.group == h).map_or(to, |i| i + 1);
+                to = if to - lo < hi - to { lo } else { hi };
+            }
+        }
+        rest.splice(to..to, block);
+        self.layers = rest;
+        self.tidy();
+    }
+
+    /// One step up or down in the list (a mask moves its layer). At the edge of
+    /// a group the layer goes in or out of it; a folded group is passed whole.
+    pub fn step_layer(&mut self, id: LayerId, up: bool) -> bool {
+        let id = self.get(id).map_or(id, |l| l.mask_of.unwrap_or(l.id));
+        let rows: Vec<(LayerId, Option<u64>, bool)> = self.layers.iter().filter(|l| l.mask_of.is_none()).map(|l| (l.id, l.group, l.place.is_some())).collect();
+        let Some(i) = rows.iter().position(|r| r.0 == id) else { return false };
+        let (_, own, placed) = rows[i];
+        let next = if up { i.checked_add(1) } else { i.checked_sub(1) }.and_then(|j| rows.get(j)).copied();
+        if own.is_some() && next.is_none_or(|n| n.1 != own) {
+            let Some(l) = self.get_mut(id) else { return false };
+            l.group = None;
+            self.tidy();
+            return true;
+        }
+        let Some((nid, ng, _)) = next else { return false };
+        if let Some(g) = ng.filter(|_| own.is_none()) {
+            if !placed && self.groups.iter().any(|x| x.id == g && x.open) {
+                if let Some(l) = self.get_mut(id) {
+                    l.group = Some(g);
+                }
+                self.tidy();
+                return true;
+            }
+            let at = if up { self.layers.iter().rposition(|l| l.group == Some(g)).map(|i| i + 1) } else { self.layers.iter().position(|l| l.group == Some(g)) };
+            self.move_layer(id, at.unwrap_or(0), None);
+            return true;
+        }
+        // past the next row, its masks too (they are just under it)
+        let Some(n) = self.index_of(nid) else { return false };
+        let at = if up { n + 1 } else { n - self.layers[..n].iter().rev().take_while(|m| m.mask_of == Some(nid)).count() };
+        self.move_layer(id, at, own);
+        true
+    }
+
+    /// As `step_layer`, a whole group past the next layer or group.
+    pub fn step_group(&mut self, g: u64, up: bool) -> bool {
+        let (Some(lo), Some(hi)) = (self.layers.iter().position(|l| l.group == Some(g)), self.layers.iter().rposition(|l| l.group == Some(g))) else { return false };
+        let n = if up { hi + 1 } else { lo.wrapping_sub(1) };
+        let Some(next) = self.layers.get(n) else { return false };
+        let key = |l: &Layer| (l.group, if l.group.is_some() { 0 } else { l.mask_of.unwrap_or(l.id) });
+        let k = key(next);
+        let run = if up { self.layers[n..].iter().take_while(|l| key(l) == k).count() } else { self.layers[..=n].iter().rev().take_while(|l| key(l) == k).count() };
+        self.move_group(g, if up { n + run } else { n + 1 - run });
+        true
     }
 
     /// Layers in drawing order. Layers placed in a space are drawn together, far to
@@ -1369,7 +1547,7 @@ impl Document {
         let cams = crate::persp::cameras(&self.spaces);
         let mut acc: Option<Rect> = None;
         // sounds draw nothing in a picture
-        for l in self.layers.iter().filter(|l| l.visible && l.mask_of.is_none() && !matches!(l.kind, LayerKind::Audio(_))) {
+        for l in self.layers.iter().filter(|l| self.shows(l) && l.mask_of.is_none() && !matches!(l.kind, LayerKind::Audio(_))) {
             // layers in a space only show inside its mask
             let clip = l.place.as_ref().and_then(|pl| self.spaces.iter().find(|s| s.id == pl.space)).map(|s| s.clip());
             if let Some(b) = l.shown_bounds(&cams).map(|b| clip.map_or(b, |c| b.intersect(c))).filter(|b| b.is_positive()) {
@@ -1406,6 +1584,67 @@ mod tests {
         // one new tile in c
         assert!(c.bytes_not_in(&a) > 256 * 256 * 4);
         assert_eq!(a.bytes_not_in(&c), 4096);
+    }
+
+    fn names(d: &Document) -> String {
+        d.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Layers a, b, c, d bottom first, and a mask "m" of `a` at the very bottom.
+    fn stack() -> (Document, [LayerId; 5]) {
+        let mut d = Document::default();
+        let ids = ["m", "a", "b", "c", "d"].map(|n| d.insert(n.into(), LayerKind::Vector(VectorLayer::default()), None));
+        d.get_mut(ids[0]).unwrap().mask_of = Some(ids[1]);
+        (d, ids)
+    }
+
+    #[test]
+    fn a_mask_goes_with_its_layer() {
+        let (mut d, [_, a, b, _, _]) = stack();
+        d.move_layer(a, 5, None);
+        assert_eq!(names(&d), "b c d m a");
+        assert!(d.step_layer(a, false));
+        assert_eq!(names(&d), "b c m a d");
+        // a neighbour passes the layer and its mask in one step
+        d.step_layer(b, true);
+        d.step_layer(b, true);
+        assert_eq!(names(&d), "c m a b d");
+        // into a group with its layer, and out again
+        let g = d.group_layers(&[a, b], "g".into()).unwrap();
+        assert!(d.layers.iter().filter(|l| l.group == Some(g)).count() == 3);
+        d.ungroup(g);
+        assert!(d.layers.iter().all(|l| l.group.is_none()) && d.groups.is_empty());
+    }
+
+    #[test]
+    fn groups_stay_together() {
+        let (mut d, [_, a, b, c, dd]) = stack();
+        // gathered where the topmost is
+        let g = d.group_layers(&[a, c], "g".into()).unwrap();
+        assert_eq!(names(&d), "b m a c d");
+        // a layer steps in at the edge, through, and out
+        for want in ["b m a c d", "m a b c d", "m a c b d", "m a c b d", "m a c d b"] {
+            assert!(d.step_layer(b, true));
+            assert_eq!(names(&d), want);
+        }
+        assert!(!d.step_layer(b, true) && d.get(b).unwrap().group.is_none());
+        // a folded one is passed whole
+        d.groups[0].open = false;
+        d.step_layer(dd, false);
+        assert_eq!(names(&d), "d m a c b");
+        // the whole group past a layer
+        assert!(d.step_group(g, true) && !d.step_group(g, true));
+        assert_eq!(names(&d), "d b m a c");
+        d.move_group(g, 0);
+        assert_eq!(names(&d), "m a c d b");
+        assert!(d.step_group(g, true));
+        assert_eq!(names(&d), "d m a c b");
+        // what is put in above a member joins; an emptied group goes
+        let n = d.insert("n".into(), LayerKind::Vector(VectorLayer::default()), Some(a));
+        assert_eq!(d.get(n).unwrap().group, Some(g));
+        d.layers.retain(|l| l.group.is_none());
+        d.tidy();
+        assert!(d.groups.is_empty());
     }
 
     #[test]

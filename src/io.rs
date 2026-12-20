@@ -71,6 +71,8 @@ struct FileDoc {
     timeline: crate::anim::Timeline,
     #[serde(default)]
     cameras: Vec<crate::anim::CanvasCam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<crate::doc::Group>,
     /// Sound clips of files before 0.54.0; they load as sound layers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audio: Vec<crate::anim::AudioClip>,
@@ -98,6 +100,8 @@ struct FileLayer {
     mask_invert: bool,
     #[serde(default = "unit_res")]
     mask_res: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<u64>,
 }
 
 fn unit_res() -> f32 {
@@ -304,13 +308,14 @@ fn write_project(doc: &Document, tmp: &Path) -> Result<(), String> {
                 LayerKind::Audio(a) => FileKind::Audio(a.clone()),
                 LayerKind::Fx(fx) => FileKind::Fx(fx.clone()),
             };
-            layers.push(FileLayer { id: l.id, name: l.name.clone(), visible: l.visible, locked: l.locked, opacity: l.opacity, kind, place: l.place.clone(), anim: l.anim.clone(), mask_of: l.mask_of, mask_anchor: l.mask_anchor, mask_pose: l.mask_pose, mask_invert: l.mask_invert, mask_res: l.mask_res });
+            layers.push(FileLayer { id: l.id, name: l.name.clone(), visible: l.visible, locked: l.locked, opacity: l.opacity, kind, place: l.place.clone(), anim: l.anim.clone(), mask_of: l.mask_of, mask_anchor: l.mask_anchor, mask_pose: l.mask_pose, mask_invert: l.mask_invert, mask_res: l.mask_res, group: l.group });
         }
-        // the lowest version that can read it all: 2 only with brush strokes,
+        // the lowest version that can read it all: 3 only with layer groups (an
+        // earlier one would filter past them), 2 only with brush strokes,
         // so earlier releases still open the rest
         let strokes = doc.layers.iter().any(|l| matches!(&l.kind, LayerKind::Raster(r) if !r.strokes.is_empty()));
-        let version = if strokes { 2 } else { 1 };
-        let fd = FileDoc { version, next_id: doc.next_id, export_frame: doc.export_frame.map(r2a), layers, spaces: doc.spaces.clone(), timeline: doc.timeline.clone(), cameras: doc.cameras.clone(), audio: Vec::new() };
+        let version = if !doc.groups.is_empty() { 3 } else if strokes { 2 } else { 1 };
+        let fd = FileDoc { version, next_id: doc.next_id, export_frame: doc.export_frame.map(r2a), layers, spaces: doc.spaces.clone(), timeline: doc.timeline.clone(), cameras: doc.cameras.clone(), groups: doc.groups.clone(), audio: Vec::new() };
         zip.start_file("doc.json", deflate).map_err(|e| e.to_string())?;
         zip.write_all(&serde_json::to_vec_pretty(&fd).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let w = zip.finish().map_err(|e| e.to_string())?;
@@ -325,8 +330,9 @@ fn write_project(doc: &Document, tmp: &Path) -> Result<(), String> {
 /// layer kind, filter or enum value: anything serde would refuse), so that
 /// reader can say the file is newer instead of failing on a field name.
 /// Releases up to 1.0.1.R wrote 1 and did not check it. 2 (0.108.0): brush
-/// strokes kept as strokes; a file is written as 1 when it has none.
-pub const FILE_VERSION: u32 = 2;
+/// strokes kept as strokes; a file is written as 1 when it has none. 3
+/// (0.109.0): layer groups; written only with one.
+pub const FILE_VERSION: u32 = 3;
 
 /// The version a project's `doc.json` states (0 when it states none).
 fn stated_version(json: &[u8]) -> u32 {
@@ -362,7 +368,7 @@ pub fn load_project(path: &Path) -> Result<Document, String> {
     }
     let fd: FileDoc = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
     let mut images: HashMap<String, ImageSource> = HashMap::new();
-    let mut doc = Document { layers: Vec::new(), export_frame: fd.export_frame.map(a2r), next_id: fd.next_id, spaces: fd.spaces, timeline: fd.timeline, cameras: fd.cameras, film: None };
+    let mut doc = Document { layers: Vec::new(), export_frame: fd.export_frame.map(a2r), next_id: fd.next_id, spaces: fd.spaces, timeline: fd.timeline, cameras: fd.cameras, groups: fd.groups, film: None };
     let old_audio = fd.audio;
     for fl in fd.layers {
         let kind = match fl.kind {
@@ -439,7 +445,7 @@ pub fn load_project(path: &Path) -> Result<Document, String> {
             FileKind::Fx(fx) => LayerKind::Fx(fx),
         };
         doc.next_id = doc.next_id.max(fl.id);
-        doc.layers.push(Layer { id: fl.id, name: fl.name, visible: fl.visible, locked: fl.locked, opacity: fl.opacity, kind, place: fl.place, anim: fl.anim, mask_of: fl.mask_of, mask_anchor: fl.mask_anchor, mask_pose: fl.mask_pose, mask_invert: fl.mask_invert, mask_res: fl.mask_res });
+        doc.layers.push(Layer { id: fl.id, name: fl.name, visible: fl.visible, locked: fl.locked, opacity: fl.opacity, kind, place: fl.place, anim: fl.anim, mask_of: fl.mask_of, mask_anchor: fl.mask_anchor, mask_pose: fl.mask_pose, mask_invert: fl.mask_invert, mask_res: fl.mask_res, group: fl.group });
     }
     clips_to_layers(&mut doc, old_audio);
     // one key per value (files before 0.97.0 held several in one)
@@ -514,8 +520,10 @@ fn sanitize(doc: &mut Document) {
         fix_anim(&mut c.anim);
     }
     // new ids start past every id the file uses
-    let most = doc.layers.iter().map(|l| l.id).chain(doc.spaces.iter().map(|s| s.id)).chain(doc.spaces.iter().flat_map(|s| s.walls.iter().map(|w| w.id))).chain(doc.cameras.iter().map(|c| c.id)).max().unwrap_or(0);
+    let most = doc.layers.iter().map(|l| l.id).chain(doc.spaces.iter().map(|s| s.id)).chain(doc.spaces.iter().flat_map(|s| s.walls.iter().map(|w| w.id))).chain(doc.cameras.iter().map(|c| c.id)).chain(doc.groups.iter().map(|g| g.id)).max().unwrap_or(0);
     doc.next_id = doc.next_id.max(most);
+    // files before 0.109.0 can hold a mask away from its layer
+    doc.tidy();
 }
 
 /// Sound clips of older files become sound layers: same time, trim, volume and
@@ -533,7 +541,7 @@ fn clips_to_layers(doc: &mut Document, clips: Vec<crate::anim::AudioClip>) {
         anim.span = Some([c.start, c.start + c.len]);
         anim.video_start = c.offset;
         let id = doc.new_id();
-        doc.layers.push(Layer { id, name: c.name, visible: true, locked: false, opacity: 1.0, kind, place: None, anim: Some(anim), mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0 });
+        doc.layers.push(Layer { id, name: c.name, visible: true, locked: false, opacity: 1.0, kind, place: None, anim: Some(anim), mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0, group: None });
     }
 }
 
@@ -659,6 +667,34 @@ mod video_tests {
         crate::anim::evaluate(&mut back);
         let LayerKind::Fx(fx) = &back.layers[0].kind else { panic!() };
         assert!((fx.v[0] - 0.4).abs() < 1e-3 && (fx.v[1] + 0.3).abs() < 1e-6, "{:?}", fx.v);
+    }
+
+    /// Groups come back with their layers, name, eye and fold; only a file
+    /// with one states version 3.
+    #[test]
+    fn groups_roundtrip() {
+        let mut doc = Document::default();
+        let a = doc.insert("a".into(), LayerKind::Vector(Default::default()), None);
+        let b = doc.insert("b".into(), LayerKind::Vector(Default::default()), None);
+        let path = std::env::temp_dir().join("dv_groups_roundtrip.void");
+        let version = || {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let mut v = Vec::new();
+            z.by_name("doc.json").unwrap().read_to_end(&mut v).unwrap();
+            stated_version(&v)
+        };
+        save_project(&doc, &path).unwrap();
+        assert_eq!(version(), 1);
+        let g = doc.group_layers(&[a], "g".into()).unwrap();
+        (doc.groups[0].visible, doc.groups[0].open) = (false, false);
+        save_project(&doc, &path).unwrap();
+        assert_eq!(version(), 3);
+        let back = load_project(&path).unwrap();
+        assert_eq!((back.groups.len(), back.groups[0].name.as_str(), back.groups[0].visible, back.groups[0].open), (1, "g", false, false));
+        assert_eq!((back.get(a).unwrap().group, back.get(b).unwrap().group), (Some(g), None));
+        assert!(!back.shows(back.get(a).unwrap()) && back.shows(back.get(b).unwrap()));
+        assert!(back.next_id >= g);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

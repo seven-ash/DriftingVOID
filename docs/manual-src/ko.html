@@ -105,7 +105,7 @@
     <li><i>3</i><span><strong>현재 색</strong> 누르면 팔레트</span></li>
     <li><i>4</i><span><strong>캔버스</strong> 끝이 없고, 사진은 원본 해상도로 놓입니다</span></li>
     <li><i>5</i><span><strong>도구 · 선택한 항목</strong> 지금 도구의 설정과 고른 레이어의 속성</span></li>
-    <li><i>6</i><span><strong>레이어</strong> 위로, 아래로, 복제, 삭제, FX 레이어 추가 단추. 끌어서 순서 바꾸기, 두 번 눌러 이름 바꾸기</span></li>
+    <li><i>6</i><span><strong>레이어</strong> 위로, 아래로, 복제, 삭제, 그룹, FX 레이어 추가 단추. 끌어서 순서 바꾸기, 두 번 눌러 이름 바꾸기</span></li>
     <li><i>7</i><span><strong>상태 줄</strong> 배율, 좌표, 방금 한 일</span></li>
   </ul>
 
@@ -275,6 +275,7 @@
   <h3>복제, 삭제, 비우기</h3>
   <table>
     <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>복제</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></td><td>고른 레이어를 그룹으로 묶기 · 풀기</td></tr>
     <tr><td><kbd>Backspace</kbd></td><td>고른 레이어 <strong>삭제</strong></td></tr>
     <tr><td><kbd>Delete</kbd></td><td>고른 브러시·펜 레이어와 마스크를 <strong>비우기</strong> (레이어는 남김)</td></tr>
     <tr><td>획이나 픽셀 일부를 고른 경우</td><td>두 키 모두 고른 부분만 지웁니다</td></tr>
@@ -293,7 +294,7 @@
   <div class="side">
     <div>
       <h3>만들기와 칠하기</h3>
-      <p>레이어 줄이나 속성 카드의 <span class="ui">마스크</span>를 누르면 그 레이어 밑에 마스크 레이어가 생깁니다. 마스크를 고른 채:</p>
+      <p>레이어 줄이나 속성 카드의 <span class="ui">마스크</span>를 누르면 그 레이어 밑에 마스크 레이어가 생기고, 목록에서 늘 함께 움직입니다. 마스크를 고른 채:</p>
       <ul>
         <li>브러시, 펜, 사각형으로 칠한 곳이 가려집니다. 가려진 곳은 캔버스에 붉게 보입니다.</li>
         <li>지우개는 되살립니다. <kbd>Alt</kbd>를 누르고 사각형을 그려도 되살립니다.</li>
@@ -344,6 +345,7 @@
     <li>카드의 <span class="ui">필터</span>에서 효과를 고르고 값을 다이얼로 정합니다. 값마다 타임라인 키를 넣을 수 있습니다.</li>
     <li><span class="ui">혼합</span>은 처음에 <span class="ui">복사</span>(아래 그림을 필터 결과로 바꿈)입니다. 다른 모드로 섞을 수도 있습니다.</li>
     <li>FX 레이어에도 마스크를 달아 일부에만 걸 수 있습니다. 레이어 순서를 바꾸면 걸리는 범위가 바뀝니다.</li>
+    <li>그룹 안에 두면 그 그룹에서 아래에 있는 레이어에만 걸립니다.</li>
   </ol>
 
   <h3>필터</h3>

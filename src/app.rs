@@ -596,11 +596,16 @@ fn parse_hex(s: &str) -> Option<Color32> {
 /// its keyed layers show the playhead's moment (at the same time they keep
 /// what they had, a change without a key included). A video layer's own
 /// preview position, loop switch and speed stay too (the same clip in both),
-/// and a space's grid switch.
+/// and a space's grid switch, and which groups are folded in the list.
 fn keep_navigation(doc: &mut Document, now: &Document) {
     for s in &mut doc.spaces {
         if let Some(cur) = now.spaces.iter().find(|c| c.id == s.id) {
             s.grid = cur.grid;
+        }
+    }
+    for g in &mut doc.groups {
+        if let Some(cur) = now.groups.iter().find(|c| c.id == g.id) {
+            g.open = cur.open;
         }
     }
     for l in &mut doc.layers {
@@ -1080,6 +1085,12 @@ pub struct App {
     rail_hint_h: f32,
     space_held: bool,
     layer_drag: Option<LayerId>,
+    /// The layer group being dragged in the list.
+    group_drag: Option<u64>,
+    /// The group whose row was clicked; picked while the selection is still
+    /// exactly its layers (`picked_group`).
+    group_sel: Option<u64>,
+    /// The layer or layer group being renamed (they share one run of ids).
     renaming: Option<LayerId>,
     rename_buf: String,
     rename_focus: bool,
@@ -1483,6 +1494,8 @@ impl App {
             rail_hint_h: 0.0,
             space_held: false,
             layer_drag: None,
+            group_drag: None,
+            group_sel: None,
             renaming: None,
             rename_buf: String::new(),
             rename_focus: false,
@@ -2191,6 +2204,17 @@ impl App {
             app.sel = ids.first().copied();
             app.extra_sel = ids.iter().skip(1).copied().collect();
         }
+        // DV_GROUP=n: the top n layers in a group, its row picked (captures);
+        // negative: folded
+        if let Some(n) = std::env::var("DV_GROUP").ok().and_then(|v| v.parse::<i32>().ok()) {
+            let ids: Vec<LayerId> = app.doc.layers.iter().rev().filter(|l| l.mask_of.is_none()).take(n.unsigned_abs() as usize).map(|l| l.id).collect();
+            app.sel = ids.first().copied();
+            app.extra_sel = ids.iter().skip(1).copied().collect();
+            app.group_selected();
+            if n < 0 {
+                app.doc.groups.iter_mut().for_each(|g| g.open = false);
+            }
+        }
         // DV_LOCK_SEL=1: the selected layer starts locked (captures of the locked panel)
         if std::env::var_os("DV_LOCK_SEL").is_some() {
             if let Some(l) = app.sel.and_then(|id| app.doc.get_mut(id)) {
@@ -2307,6 +2331,7 @@ impl App {
                     self.fix_sel();
                 }
             }
+            self.doc.tidy();
             let prev = std::mem::replace(&mut self.committed, self.doc.clone());
             self.doc_rev += 1;
             let (sel, extra, sub) = std::mem::replace(&mut self.committed_sel, (self.sel, self.extra_sel.clone(), self.sub.clone()));
@@ -2391,6 +2416,53 @@ impl App {
     /// Primary selection first, then the rest.
     fn selected_ids(&self) -> Vec<LayerId> {
         self.sel.into_iter().chain(self.extra_sel.iter().copied()).collect()
+    }
+
+    /// The group picked by its row: its layers are what is selected.
+    fn picked_group(&self) -> Option<u64> {
+        let g = self.group_sel?;
+        let (mut a, mut b) = (self.selected_ids(), self.doc.members(g));
+        a.sort_unstable();
+        b.sort_unstable();
+        (!b.is_empty() && a == b).then_some(g)
+    }
+
+    /// Selects a group by its layers, the topmost one first (a new FX layer
+    /// then goes on top, in the group).
+    fn pick_group(&mut self, g: u64) {
+        let mut ids = self.doc.members(g);
+        self.select_only(ids.pop());
+        self.extra_sel = ids;
+        self.group_sel = Some(g);
+    }
+
+    /// The selected layers into a new group (Ctrl+G).
+    fn group_selected(&mut self) {
+        if self.sel.is_none() || self.picked_group().is_some() {
+            return;
+        }
+        let names: Vec<String> = (1..=self.doc.groups.len() + 1).map(|n| crate::i18n::trf("그룹 {}", &[format!("{n}")])).collect();
+        let name = names.into_iter().find(|n| self.doc.groups.iter().all(|g| g.name != *n)).unwrap_or_default();
+        match self.doc.group_layers(&self.selected_ids(), name) {
+            Some(g) => {
+                self.pick_group(g);
+                self.status = crate::i18n::tr("그룹 · 안의 FX는 그룹 안 아래 레이어에만").into();
+                self.mark();
+            }
+            None => self.status = crate::i18n::tr("3D 공간의 레이어는 그룹에 못 넣음").into(),
+        }
+    }
+
+    /// Takes apart the groups the selected layers are in (Ctrl+Shift+G).
+    fn ungroup_selected(&mut self) {
+        let gs: Vec<u64> = self.selected_ids().iter().filter_map(|id| self.doc.get(*id)?.group).collect();
+        if gs.is_empty() {
+            return;
+        }
+        gs.into_iter().for_each(|g| self.doc.ungroup(g));
+        self.group_sel = None;
+        self.status = crate::i18n::tr("그룹 풂").into();
+        self.mark();
     }
 
     fn is_selected(&self, id: LayerId) -> bool {
@@ -2520,6 +2592,8 @@ impl App {
         self.nav3d = None;
         self.light_drag = None;
         self.layer_drag = None;
+        self.group_drag = None;
+        self.group_sel = None;
         self.renaming = None;
         self.palette = None;
         self.wand = None;
@@ -2597,7 +2671,7 @@ impl App {
         let idx = self.doc.layers.iter().position(|l| is_paint_layer(&l.kind)).unwrap_or(self.doc.layers.len());
         let id = self.doc.new_id();
         let kind = LayerKind::Image(ImageLayer::new(src, at));
-        self.doc.layers.insert(idx, Layer { id, name, visible: true, locked: false, opacity: 1.0, kind, place: None, anim: None, mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0 });
+        self.doc.layers.insert(idx, Layer { id, name, visible: true, locked: false, opacity: 1.0, kind, place: None, anim: None, mask_of: None, mask_anchor: None, mask_pose: None, mask_invert: false, mask_res: 1.0, group: None });
         self.sel = Some(id);
         self.mark();
         id
@@ -3572,7 +3646,7 @@ impl App {
             .layers
             .iter()
             .rev()
-            .filter(|l| l.visible && l.place.is_none() && l.mask_of.is_none() && (l.id != owner || keep_owner))
+            .filter(|l| self.doc.shows(l) && l.place.is_none() && l.mask_of.is_none() && (l.id != owner || keep_owner))
             .find(|l| matches!(&l.kind, LayerKind::Image(im) if im.contains(w)))
             .map(|l| l.id)
     }
@@ -3855,6 +3929,7 @@ impl App {
             mask_pose: None,
             mask_invert: false,
             mask_res: 1.0,
+            group: self.doc.layers[i].group,
         };
         // just under its layer, so the list shows it beneath
         self.doc.layers.insert(i, layer);
@@ -4870,7 +4945,8 @@ impl App {
         let kind = LayerKind::Fx(crate::doc::FxLayer::new(crate::doc::Filter::Blur));
         let id = self.doc.insert("FX".into(), kind, above.or_else(|| self.doc.layers.last().map(|l| l.id)));
         self.select_only(Some(id));
-        self.status = crate::i18n::tr("FX 레이어 · 아래 레이어에 필터").into();
+        let grouped = self.doc.get(id).is_some_and(|l| l.group.is_some());
+        self.status = if grouped { crate::i18n::tr("FX 레이어 · 그룹 안 아래 레이어에 필터") } else { crate::i18n::tr("FX 레이어 · 아래 레이어에 필터") }.into();
         self.mark();
     }
 
@@ -4898,12 +4974,12 @@ impl App {
                 // keyed volume: the keys, not the sampled value that moves while playing
                 let keyed = an.keys.iter().any(|k| k.ch & crate::anim::ch::VOL != 0);
                 let span = an.span.map(|s| (s[0].to_bits(), s[1].to_bits()));
-                (l.id, l.visible, span, an.video_start.to_bits(), a.len.to_bits(), if keyed { 0 } else { a.volume.to_bits() }, a.mute).hash(&mut h);
+                (l.id, self.doc.shows(l), span, an.video_start.to_bits(), a.len.to_bits(), if keyed { 0 } else { a.volume.to_bits() }, a.mute).hash(&mut h);
                 vol_keys_hash(an, &mut h);
             }
             if let LayerKind::Image(im) = &l.kind {
                 if let Some(v) = &im.video {
-                    (l.id, l.visible, v.mute, v.speed.to_bits(), l.anim.as_ref().and_then(|a| a.span).map(|s| (s[0].to_bits(), s[1].to_bits()))).hash(&mut h);
+                    (l.id, self.doc.shows(l), v.mute, v.speed.to_bits(), l.anim.as_ref().and_then(|a| a.span).map(|s| (s[0].to_bits(), s[1].to_bits()))).hash(&mut h);
                     let keyed = l.anim.as_ref().is_some_and(|a| a.keys.iter().any(|k| k.ch & crate::anim::ch::VOL != 0));
                     if keyed {
                         vol_keys_hash(l.anim.as_ref().unwrap(), &mut h);
@@ -4979,7 +5055,7 @@ impl App {
     /// Everything that sounds on the timeline right now.
     fn timeline_voices(&self) -> Vec<crate::audio::Voice> {
         let mut out = Vec::new();
-        for l in self.doc.layers.iter().filter(|l| l.visible) {
+        for l in self.doc.layers.iter().filter(|l| self.doc.shows(l)) {
             let (LayerKind::Audio(a), Some(an)) = (&l.kind, l.anim.as_ref()) else { continue };
             let Some([s0, e0]) = an.span.filter(|s| s[1] > s[0]) else { continue };
             if a.mute || a.len <= 0.0 {
@@ -4996,7 +5072,7 @@ impl App {
             let Some(Some(d)) = self.audio_cache.get(&v.path) else { continue };
             let (t0, src0) = l.anim.as_ref().map_or((0.0, 0.0), |a| (a.start(), a.video_start));
             let span = l.anim.as_ref().and_then(|a| a.span).map_or((0.0, f64::MAX), |s| (s[0], s[1]));
-            if l.visible {
+            if self.doc.shows(l) {
                 let end = span.1.min(self.doc.timeline.duration.max(t0) + 1.0);
                 let env = l.anim.as_ref().and_then(|a| crate::anim::vol_envelope(a, span.0.max(0.0), end)).map(Arc::new);
                 out.push(crate::audio::Voice { data: d.clone(), t0, src0, speed: v.speed, span, gain: v.volume, env, wrap: v.looping.then_some(v.info.duration) });
@@ -5255,7 +5331,7 @@ impl App {
         }
         // a sound still being decoded would be left out of the video
         if d.audio && d.codec.audio() {
-            let waiting = self.doc.layers.iter().filter(|l| l.visible).any(|l| match &l.kind {
+            let waiting = self.doc.layers.iter().filter(|l| self.doc.shows(l)).any(|l| match &l.kind {
                 LayerKind::Audio(a) => !a.mute && self.audio_busy.contains(&a.path),
                 LayerKind::Image(im) => im.video.as_ref().is_some_and(|v| v.info.audio && !v.mute && self.audio_busy.contains(&v.path)),
                 _ => false,
@@ -5577,6 +5653,7 @@ impl App {
 
     fn duplicate_selected(&mut self) {
         let ids = self.selected_ids();
+        let whole = self.picked_group();
         let mut new_ids = Vec::new();
         for id in ids {
             let Some(idx) = self.doc.index_of(id) else { continue };
@@ -5613,6 +5690,17 @@ impl App {
             }
             self.doc.layers.insert(idx + 1 + n, copy);
         }
+        // a picked group: the copies make a group of their own
+        if let Some(mut g) = whole.and_then(|g| self.doc.groups.iter().find(|x| x.id == g)).cloned() {
+            g.id = self.doc.new_id();
+            let gid = g.id;
+            self.doc.groups.push(g);
+            self.doc.layers.iter_mut().filter(|l| new_ids.contains(&l.id)).for_each(|l| l.group = Some(gid));
+            self.doc.tidy();
+            self.pick_group(gid);
+            self.mark();
+            return;
+        }
         if let Some((first, rest)) = new_ids.split_first() {
             self.sel = Some(*first);
             self.extra_sel = rest.to_vec();
@@ -5620,12 +5708,14 @@ impl App {
         }
     }
 
-    fn move_selected(&mut self, delta: i32) {
-        let Some(id) = self.sel else { return };
-        let Some(i) = self.doc.index_of(id) else { return };
-        let j = i as i32 + delta;
-        if j >= 0 && (j as usize) < self.doc.layers.len() {
-            self.doc.layers.swap(i, j as usize);
+    /// One step up or down in the list: the picked group, or the selected layer.
+    fn move_selected(&mut self, up: bool) {
+        let moved = match (self.picked_group(), self.sel) {
+            (Some(g), _) => self.doc.step_group(g, up),
+            (None, Some(id)) => self.doc.step_layer(id, up),
+            _ => false,
+        };
+        if moved {
             self.mark();
         }
     }
@@ -5755,7 +5845,7 @@ impl App {
     /// the topmost existing one, otherwise a new one.
     fn paint_target(&mut self, vector: bool) -> LayerId {
         let usable = |l: &Layer| {
-            l.visible
+            self.doc.shows(l)
                 && !l.locked
                 && l.mask_of.is_none()
                 && l.place.is_none()
@@ -5780,7 +5870,7 @@ impl App {
     fn hit_layer(&self, w0: Pos2, tol0: f32) -> Option<LayerId> {
         let cams = crate::persp::cameras(&self.doc.spaces);
         for l in self.doc.draw_order(&cams).into_iter().rev() {
-            if !l.visible || l.locked || l.mask_of.is_some() {
+            if !self.doc.shows(l) || l.locked || l.mask_of.is_some() {
                 continue;
             }
             // placed layers: test in their 2D content coordinates
@@ -6291,7 +6381,7 @@ impl App {
                             self.status = crate::i18n::tr("3D 공간 안 레이어는 지우개 불가 · 공간에서 뺀 뒤 지우기").into();
                             return;
                         }
-                        Some(l) if is_paint_layer(&l.kind) && !l.locked && l.visible => l.id,
+                        Some(l) if is_paint_layer(&l.kind) && !l.locked && self.doc.shows(l) => l.id,
                         _ => {
                             self.status = crate::i18n::tr("지울 그림 레이어를 먼저 선택").into();
                             return;
@@ -6388,7 +6478,7 @@ impl App {
             }
             Tool::Text => {
                 let hit = self.doc.layers.iter().rev().find(|l| {
-                    l.visible && !l.locked && l.place.is_none() && matches!(&l.kind, LayerKind::Text(t) if {
+                    self.doc.shows(l) && !l.locked && l.place.is_none() && matches!(&l.kind, LayerKind::Text(t) if {
                         let r = crate::text::layout(t).rect(t.pos);
                         r.expand(tol).contains(crate::doc::rot_about(w, r.center(), -t.rotation))
                     })
@@ -6464,7 +6554,7 @@ impl App {
                     }
                 }
                 let img = self.doc.layers.iter().rev().find(|l| {
-                    l.visible && !l.locked && matches!(&l.kind, LayerKind::Image(im) if im.contains(w))
+                    self.doc.shows(l) && !l.locked && matches!(&l.kind, LayerKind::Image(im) if im.contains(w))
                 });
                 match img {
                     Some(l) => self.sel = Some(l.id),
@@ -7976,7 +8066,7 @@ impl App {
                     let mut ids = Vec::new();
                     let mut sub = SubSel::default();
                     let cams = crate::persp::cameras(&self.doc.spaces);
-                    for l in self.doc.layers.iter().rev().filter(|l| l.visible && !l.locked && l.mask_of.is_none()) {
+                    for l in self.doc.layers.iter().rev().filter(|l| self.doc.shows(l) && !l.locked && l.mask_of.is_none()) {
                         // layers in a space: whole, judged where they show (not
                         // where they sat on the canvas before going in)
                         if l.place.is_some() {
@@ -8043,7 +8133,7 @@ impl App {
                 let mut ids = Vec::new();
                 let mut sub = SubSel::default();
                 let cams = crate::persp::cameras(&self.doc.spaces);
-                for l in self.doc.layers.iter().rev().filter(|l| l.visible && !l.locked && l.mask_of.is_none()) {
+                for l in self.doc.layers.iter().rev().filter(|l| self.doc.shows(l) && !l.locked && l.mask_of.is_none()) {
                     if l.place.is_some() {
                         if l.shown_bounds(&cams).is_some_and(|lb| in_poly(lb.center(), &pts)) {
                             ids.push(l.id);
@@ -8231,7 +8321,7 @@ impl App {
                             // a click: fit the space to the photo under the pointer
                             let w = self.xf().s2w(sp);
                             let img = self.doc.layers.iter().rev().find_map(|l| match &l.kind {
-                                LayerKind::Image(im) if l.visible && im.contains(w) => l.bounds().map(|b| (b, l.id, [im.center.x, im.center.y, im.scale, im.rotation])),
+                                LayerKind::Image(im) if self.doc.shows(l) && im.contains(w) => l.bounds().map(|b| (b, l.id, [im.center.x, im.center.y, im.scale, im.rotation])),
                                 _ => None,
                             });
                             match img {
@@ -8720,6 +8810,12 @@ impl App {
         }
         if k(cmd, Key::D) {
             self.duplicate_selected();
+        }
+        if k(cs, Key::G) {
+            self.ungroup_selected();
+        }
+        if k(cmd, Key::G) {
+            self.group_selected();
         }
         // UI scale: before Ctrl+0, which also matches while Alt is held
         let ca = Modifiers::COMMAND | Modifiers::ALT;
@@ -10189,16 +10285,24 @@ impl App {
             ui.add_enabled_ui(sel, |ui| {
                 use crate::kit::{icon_button, Icon};
                 if icon_button(ui, Icon::Up, crate::i18n::tr("위로"), false).clicked() {
-                    self.move_selected(1);
+                    self.move_selected(true);
                 }
                 if icon_button(ui, Icon::Down, crate::i18n::tr("아래로"), false).clicked() {
-                    self.move_selected(-1);
+                    self.move_selected(false);
                 }
                 if icon_button(ui, Icon::Duplicate, crate::i18n::tr("복제 · Ctrl+D"), false).clicked() {
                     self.duplicate_selected();
                 }
                 if icon_button(ui, Icon::Delete, crate::i18n::tr("삭제 · Backspace"), false).clicked() {
                     self.delete_selected();
+                }
+                let picked = self.picked_group().is_some();
+                if icon_button(ui, Icon::Group, if picked { crate::i18n::tr("그룹 풀기 · Ctrl+Shift+G") } else { crate::i18n::tr("그룹으로 묶기 · Ctrl+G") }, picked).clicked() {
+                    if picked {
+                        self.ungroup_selected();
+                    } else {
+                        self.group_selected();
+                    }
                 }
             });
             if crate::kit::icon_button(ui, crate::kit::Icon::Fx, crate::i18n::tr("FX 레이어 추가 · 아래 레이어에 필터"), false).clicked() {
@@ -10265,8 +10369,51 @@ impl App {
         let mut mask_click: Option<LayerId> = None;
         let renaming = self.renaming;
         let mut rename_done = false;
+        let picked_group = self.picked_group();
+        let mut group_rows: Vec<(u64, Rect)> = Vec::new();
+        let mut group_click: Option<u64> = None;
+        let mut folded = false;
         for di in 0..n {
             let li = n - 1 - di; // list shows the top layer first
+            let in_group = self.doc.layers[li].group;
+            if let Some(gi) = in_group.filter(|g| !group_rows.iter().any(|(x, _)| x == g)).and_then(|g| self.doc.groups.iter().position(|x| x.id == g)) {
+                let count = self.doc.members(self.doc.groups[gi].id).len();
+                let g = &mut self.doc.groups[gi];
+                let act = group_header(ui, g, count, width, picked_group == Some(g.id) || self.group_drag == Some(g.id), (renaming == Some(g.id)).then_some((&mut self.rename_buf, &mut self.rename_focus)));
+                group_rows.push((g.id, act.rect));
+                match act.does {
+                    Some(GroupAct::Eye) => {
+                        g.visible = !g.visible;
+                        changed = true;
+                    }
+                    Some(GroupAct::Fold) => {
+                        g.open = !g.open;
+                        folded = true;
+                    }
+                    Some(GroupAct::Pick) => group_click = Some(g.id),
+                    Some(GroupAct::Drag) => self.group_drag = Some(g.id),
+                    Some(GroupAct::Rename) => {
+                        self.renaming = Some(g.id);
+                        self.rename_buf = g.name.clone();
+                        self.rename_focus = true;
+                    }
+                    Some(GroupAct::Named(keep)) => {
+                        if keep && !self.rename_buf.trim().is_empty() {
+                            g.name = self.rename_buf.trim().to_string();
+                            changed = true;
+                        }
+                        rename_done = true;
+                    }
+                    None => {}
+                }
+            }
+            let shown = in_group.and_then(|g| self.doc.groups.iter().find(|x| x.id == g));
+            if shown.is_some_and(|g| !g.open) {
+                continue;
+            }
+            let group_on = shown.is_none_or(|g| g.visible);
+            // a mask sits under its layer's folder as its layer does
+            let mask_in = self.doc.layers[li].mask_of.and_then(|o| self.doc.get(o)).and_then(|o| o.place.as_ref()).map(|p| p.wall);
             let member_of = self.doc.layers[li].place.as_ref().map(|p| (p.space, p.wall));
             if let Some((sid, _)) = member_of.filter(|(s, _)| !header_done.contains(s)) {
                 header_done.push(sid);
@@ -10308,7 +10455,8 @@ impl App {
             let indent = match member_of {
                 Some((_, Some(_))) => 28.0,
                 Some(_) => 14.0,
-                None => 0.0,
+                None if in_group.is_some() => 14.0,
+                None => mask_in.map_or(0.0, |w| if w.is_some() { 28.0 } else { 14.0 }),
             } + if l.mask_of.is_some() { 18.0 } else { 0.0 };
             let r = Rect::from_min_max(r.min + vec2(indent, 0.0), r.max);
             let eye_r = Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(26.0, 26.0));
@@ -10329,7 +10477,7 @@ impl App {
             } else if resp.hovered() {
                 p.rect_filled(r, 8.0, FILL_1());
             }
-            let dim = if l.visible { 1.0 } else { 0.45 };
+            let dim = if l.visible && group_on { 1.0 } else { 0.45 };
             // state icons in ink, not grey (Ash, 10-22); hover shows as a fill
             if eye.hovered() {
                 p.circle_filled(eye_r.center(), 10.0, FILL_2());
@@ -10430,7 +10578,8 @@ impl App {
             } else if resp.clicked() {
                 select = Some(l.id);
             }
-            if resp.drag_started() && renaming != Some(l.id) {
+            // (a mask goes where its layer goes)
+            if resp.drag_started() && renaming != Some(l.id) && l.mask_of.is_none() {
                 self.layer_drag = Some(l.id);
             }
         }
@@ -10442,11 +10591,40 @@ impl App {
             return;
         }
 
+        if folded {
+            self.mark_quiet();
+        }
+        if let Some(g) = group_click {
+            if self.editing.is_some() {
+                self.finish_text_edit();
+            }
+            self.pick_group(g);
+        }
+        // a group dragged whole
+        if let Some(g) = self.group_drag {
+            let (pos, released) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
+            if let Some(pp) = pos {
+                let t = list_drop(&self.doc, &rows, &group_rows, pp.y);
+                // onto itself nothing moves; in another group it goes past it
+                if t.group != Some(g) {
+                    ui.painter().line_segment([pos2(ui.min_rect().left() + 6.0, t.y), pos2(ui.min_rect().left() + width - 6.0, t.y)], Stroke::new(2.0, ACCENT));
+                    if released {
+                        self.doc.move_group(g, t.at);
+                        changed = true;
+                    }
+                }
+            }
+            if released {
+                self.group_drag = None;
+            }
+            ui.ctx().request_repaint();
+        }
         // drag to reorder: insertion line between rows, drop on release
         if let Some(did) = self.layer_drag {
             let pos = ui.input(|i| i.pointer.interact_pos());
             let released = ui.input(|i| i.pointer.any_released());
-            if let (Some(pp), false) = (pos, rows.is_empty()) {
+            if let Some(pp) = pos {
+                let target = list_drop(&self.doc, &rows, &group_rows, pp.y);
                 // slot k = gap above display row k (k == rows.len(): below the last)
                 let mut slot = rows.len();
                 for (k, (_, r)) in rows.iter().enumerate() {
@@ -10455,15 +10633,19 @@ impl App {
                         break;
                     }
                 }
-                let y = if slot < rows.len() { rows[slot].1.top() - 1.0 } else { rows[rows.len() - 1].1.bottom() + 1.0 };
-                let x0 = rows[0].1.left();
+                let x0 = ui.min_rect().left();
                 let over = headers.iter().find(|(_, _, hr)| hr.contains(pp)).copied();
                 match over {
                     Some((_, _, hr)) => {
                         ui.painter().rect_stroke(hr, 8.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
                     }
+                    None if let Some(hr) = target.into => {
+                        ui.painter().rect_stroke(hr, 8.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                    }
                     None => {
-                        ui.painter().line_segment([pos2(x0 + 6.0, y), pos2(x0 + width - 6.0, y)], Stroke::new(2.0, ACCENT));
+                        // indented where the layer would be in the group
+                        let x = x0 + if target.group.is_some() { 20.0 } else { 6.0 };
+                        ui.painter().line_segment([pos2(x, target.y), pos2(x0 + width - 6.0, target.y)], Stroke::new(2.0, ACCENT));
                     }
                 }
                 // the folder a slot falls in: from just under its header to its last member
@@ -10491,18 +10673,17 @@ impl App {
                         if !locked {
                             drop_space = Some((did, sid, wid));
                         }
-                    } else if let Some(from) = self.doc.index_of(did) {
-                        // display slot -> layer index (list is top-first)
-                        let n = self.doc.layers.len();
-                        let mut to = n - slot; // index the moved layer should occupy before removal adjust
-                        let layer = self.doc.layers.remove(from);
-                        if to > from {
-                            to -= 1;
+                    } else {
+                        let placed = self.doc.get(did).is_some_and(|l| l.place.is_some());
+                        // a layer in a space taken into a group leaves the space
+                        let group = target.group.filter(|_| !placed || !locked);
+                        let inside = inside.filter(|_| group.is_none());
+                        if let Some(l) = self.doc.get_mut(did).filter(|_| group.is_some()) {
+                            l.place = None;
                         }
-                        let to = to.min(self.doc.layers.len());
-                        self.doc.layers.insert(to, layer);
+                        self.doc.move_layer(did, target.at, group);
                         changed = true;
-                        match (self.doc.layers[to].place.as_ref().map(|p| p.space), inside) {
+                        match (self.doc.get(did).and_then(|l| l.place.as_ref()).map(|p| p.space), inside) {
                             _ if locked => {}
                             (Some(_), None) => move_out = Some(did),
                             (Some(cur), Some((sp, w))) if cur != sp => drop_space = Some((did, sp, w)),
@@ -10625,6 +10806,12 @@ impl App {
             self.clear_selected();
         }
         ui.separator();
+        if crate::kit::menu_row(ui, crate::i18n::tr("그룹으로 묶기"), "Ctrl+G").clicked() {
+            self.group_selected();
+        }
+        if crate::kit::menu_row(ui, crate::i18n::tr("그룹 풀기"), "Ctrl+Shift+G").clicked() {
+            self.ungroup_selected();
+        }
         if crate::kit::menu_row(ui, crate::i18n::tr("FX 레이어 추가"), "").clicked() {
             self.add_fx();
         }
@@ -11404,7 +11591,7 @@ impl App {
                     crate::glass_gpu::update(&cg.rs, &tex, id, [at.min.x * ppp, at.min.y * ppp]);
                     crate::glass::scene_drawn(ctx.cumulative_pass_nr());
                     // what only the editor shows
-                    for l in self.doc.layers.iter().filter(|l| l.visible && self.doc.alive(l)) {
+                    for l in self.doc.layers.iter().filter(|l| self.doc.shows(l) && self.doc.alive(l)) {
                         if let LayerKind::Audio(a) = &l.kind {
                             canvas::sound_gizmo(&painter, xf.rect_w2s(a.rect()), a.mute);
                         }
@@ -11501,7 +11688,7 @@ impl App {
             ctx.request_repaint();
         }
         // the mask being edited shows as a red veil
-        if let Some(l) = self.sel.and_then(|id| self.doc.get(id)).filter(|l| l.mask_of.is_some() && l.visible) {
+        if let Some(l) = self.sel.and_then(|id| self.doc.get(id)).filter(|l| l.mask_of.is_some() && self.doc.shows(l)) {
             if let LayerKind::Raster(r) = &l.kind {
                 let view_w = Rect::from_min_max(xf.s2w(painter.clip_rect().min), xf.s2w(painter.clip_rect().max));
                 // a photo mask's tiles are in its photo's pixels
@@ -13047,6 +13234,112 @@ fn snap_angle(a: f32, start: f32, mods: Modifiers) -> f32 {
     } else {
         a
     }
+}
+
+/// Where something dragged in the layer list would land.
+struct ListDrop {
+    /// Index in `Document::layers` it goes to (as they are now).
+    at: usize,
+    group: Option<u64>,
+    /// Height of the insertion line.
+    y: f32,
+    /// The row of the group it is dropped onto.
+    into: Option<Rect>,
+}
+
+/// `rows`: the layer rows shown, top first, with their index; `groups`: the
+/// group rows. On a group's row: into the group at its top, or on the row's
+/// upper edge above the group. Between rows: the half of the row pointed at
+/// tells which side of a group's end it is.
+fn list_drop(doc: &Document, rows: &[(usize, Rect)], groups: &[(u64, Rect)], y: f32) -> ListDrop {
+    let top_of = |g: u64| doc.layers.iter().rposition(|l| l.group == Some(g)).map_or(0, |i| i + 1);
+    if let Some((g, r)) = groups.iter().find(|(_, r)| y >= r.top() && y <= r.bottom()) {
+        let above = y < r.top() + r.height() * 0.3;
+        return ListDrop { at: top_of(*g), group: (!above).then_some(*g), y: r.top() - 1.0, into: (!above).then_some(*r) };
+    }
+    // every row, the group rows too, top first
+    let mut all: Vec<(Rect, Option<usize>, Option<u64>)> = rows.iter().map(|(i, r)| (*r, Some(*i), doc.layers[*i].group)).chain(groups.iter().map(|(g, r)| (*r, None, Some(*g)))).collect();
+    all.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
+    let above = all.iter().rev().find(|r| r.0.center().y <= y);
+    let below = all.iter().find(|r| r.0.center().y > y);
+    match (above, below) {
+        // the lower half of a layer's row: under it, in its group
+        (Some((r, Some(i), g)), _) if y <= r.bottom() => ListDrop { at: *i, group: *g, y: r.bottom() + 1.0, into: None },
+        (_, Some((r, Some(i), g))) => ListDrop { at: i + 1, group: *g, y: r.top() - 1.0, into: None },
+        (_, Some((r, None, Some(g)))) => ListDrop { at: top_of(*g), group: None, y: r.top() - 1.0, into: None },
+        (Some((r, ..)), _) => ListDrop { at: 0, group: None, y: r.bottom() + 1.0, into: None },
+        _ => ListDrop { at: 0, group: None, y, into: None },
+    }
+}
+
+/// What was done on a group's row in the layer list.
+enum GroupAct {
+    Eye,
+    Fold,
+    Pick,
+    Drag,
+    Rename,
+    /// The name field was left; false: by Esc.
+    Named(bool),
+}
+
+struct GroupRow {
+    rect: Rect,
+    does: Option<GroupAct>,
+}
+
+/// A layer group's row: its eye, fold arrow, name and number of layers.
+fn group_header(ui: &mut egui::Ui, g: &crate::doc::Group, count: usize, width: f32, active: bool, rename: Option<(&mut String, &mut bool)>) -> GroupRow {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click_and_drag());
+    let cy = r.center().y;
+    let eye_r = Rect::from_center_size(pos2(r.left() + 16.0, cy), vec2(26.0, 26.0));
+    let fold_r = Rect::from_center_size(pos2(r.left() + 42.0, cy), vec2(22.0, 26.0));
+    let eye = ui.interact(eye_r, ui.id().with(("group_eye", g.id)), Sense::click());
+    let fold = ui.interact(fold_r, ui.id().with(("group_fold", g.id)), Sense::click());
+    let p = ui.painter().clone();
+    if active {
+        p.rect_filled(r, 8.0, FILL_2());
+        p.rect_filled(Rect::from_min_size(r.min + vec2(0.0, 7.0), vec2(3.0, 16.0)), 1.5, ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(r, 8.0, FILL_1());
+    }
+    for (b, at) in [(&eye, eye_r), (&fold, fold_r)] {
+        if b.hovered() {
+            p.circle_filled(at.center(), 10.0, FILL_2());
+        }
+    }
+    theme::eye_icon(&p, eye_r.center(), g.visible, INK());
+    let c = fold_r.center();
+    let pts = if g.open { [vec2(-4.0, -2.0), vec2(0.0, 2.0), vec2(4.0, -2.0)] } else { [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)] };
+    p.add(Shape::line(pts.map(|v| c + v).to_vec(), Stroke::new(1.5, INK())));
+    let name_r = Rect::from_min_max(pos2(r.left() + 58.0, r.top() + 3.0), pos2(r.right() - 34.0, r.bottom() - 3.0));
+    let mut does = None;
+    if let Some((buf, focus)) = rename {
+        let te = ui.put(name_r, egui::TextEdit::singleline(buf).desired_width(name_r.width()));
+        if std::mem::take(focus) {
+            te.request_focus();
+        }
+        if te.lost_focus() {
+            does = Some(GroupAct::Named(!ui.input(|i| i.key_pressed(Key::Escape))));
+        }
+    } else {
+        let col = if active { INK() } else { theme::LABEL() }.gamma_multiply(if g.visible { 1.0 } else { 0.45 });
+        let t = p.layout_job(elided(g.name.clone(), FontId::proportional(theme::TEXT_BODY), col, name_r.width()));
+        p.galley(pos2(name_r.left(), cy - t.size().y * 0.5), t, col);
+        if eye.clicked() {
+            does = Some(GroupAct::Eye);
+        } else if fold.clicked() {
+            does = Some(GroupAct::Fold);
+        } else if resp.double_clicked() {
+            does = Some(GroupAct::Rename);
+        } else if resp.clicked() {
+            does = Some(GroupAct::Pick);
+        } else if resp.drag_started() {
+            does = Some(GroupAct::Drag);
+        }
+    }
+    p.text(pos2(r.right() - 10.0, cy), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(theme::TEXT_SMALL), theme::LABEL());
+    GroupRow { rect: r, does }
 }
 
 /// Folder row of a 3D space in the layer list.
@@ -14715,6 +15008,40 @@ fn copy_style(b: &LayerKind, a: &LayerKind, l: &mut LayerKind) {
             pass!(b.mute, a.mute, l.mute);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// Where a drop in the list lands at a group's edges: layers o, a, b, t
+    /// bottom first, a and b in a group; rows 30 high, 2 apart.
+    #[test]
+    fn drops_round_a_group() {
+        let mut d = Document::default();
+        let [_, a, b, _] = ["o", "a", "b", "t"].map(|n| d.insert(n.into(), LayerKind::Vector(Default::default()), None));
+        let g = d.group_layers(&[a, b], "g".into()).unwrap();
+        let row = |k: usize| Rect::from_min_size(pos2(0.0, k as f32 * 32.0), vec2(200.0, 30.0));
+        // t, [g], b, a, o
+        let (rows, groups) = (vec![(3, row(0)), (2, row(2)), (1, row(3)), (0, row(4))], vec![(g, row(1))]);
+        let at = |y: f32| {
+            let t = list_drop(&d, &rows, &groups, y);
+            (t.at, t.group, t.into.is_some())
+        };
+        assert_eq!(at(5.0), (4, None, false), "above the top row");
+        assert_eq!(at(25.0), (3, None, false), "under it, above the group");
+        assert_eq!(at(34.0), (3, None, false), "the group row's upper edge");
+        assert_eq!(at(50.0), (3, Some(g), true), "onto the group row");
+        assert_eq!(at(70.0), (3, Some(g), false), "above the group's first");
+        assert_eq!(at(95.0), (2, Some(g), false), "between its two");
+        assert_eq!(at(120.0), (1, Some(g), false), "under its last, still in it");
+        assert_eq!(at(133.0), (1, None, false), "above the row under the group");
+        assert_eq!(at(400.0), (0, None, false), "past the end");
+        // folded, the group row alone at the end
+        let (rows, groups) = (vec![(3, row(0))], vec![(g, row(1))]);
+        assert_eq!(list_drop(&d, &rows, &groups, 300.0).at, 0);
+        assert_eq!(list_drop(&d, &rows, &groups, 20.0).at, 3);
     }
 }
 

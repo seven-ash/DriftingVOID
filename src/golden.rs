@@ -730,6 +730,7 @@ fn inspect_project() {
             crate::scene::Draw::Group { mode, opacity, inner } => format!("Group {mode:?} {opacity} inner {}", match inner.as_ref() { crate::scene::Draw::Projected(p) => format!("Projected {:?}", p.layer.name), crate::scene::Draw::Flat(l) => format!("Flat {:?}", l.name), _ => "other".into() }),
             crate::scene::Draw::Masked { .. } => "Masked".into(),
             crate::scene::Draw::Fx { fx, .. } => format!("Fx {:?}", fx.filter),
+            crate::scene::Draw::Own(v) => format!("Own, {} items", v.len()),
             crate::scene::Draw::Projected(p) => format!("Projected {:?} thick {}", p.layer.name, p.pl.thick),
         };
         eprintln!("  item {what} bounds {:?}", it.bounds);
@@ -819,6 +820,68 @@ fn fx_layers() {
     doc.insert("fx".into(), LayerKind::Fx(FxLayer { v: [-0.5, 0.0, 0.0, 0.0], ..FxLayer::new(Filter::BrightContrast) }), None);
     let p = draw(&doc).unwrap().pixel(50, 50).unwrap();
     assert!((110..=145).contains(&p.red()) && p.alpha() == 255, "brightness -0.5 {p:?}");
+}
+
+/// An FX layer in a group filters the group's layers under it and nothing
+/// else: not the photo under the group, not a group layer over it. For a
+/// filter that shares the picture so far and for one that draws it again,
+/// also with another FX over everything. Skipped without a GPU.
+#[test]
+fn fx_stays_in_its_group() {
+    use crate::doc::{Filter, FxLayer};
+    let region = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+    let draw = |doc: &Document, bg| crate::gpu::with_gpu(|g| g.render_ss(doc, region.center(), region.size(), 0.0, 1.0, bg, 1)).and_then(|r| r.ok());
+    let bar = |doc: &mut Document, x0: f32, x1: f32, c: Color32| doc.insert("bar".into(), LayerKind::Shape(shape(ShapeKind::Rect, pos2(x0, -20.0), pos2(x1, 120.0), c, Some(c), 0.0)), None);
+    let fx = |doc: &mut Document, f: Filter, v: [f32; 4]| doc.insert("fx".into(), LayerKind::Fx(FxLayer { v, ..FxLayer::new(f) }), None);
+    let rgb = |pm: &tiny_skia::Pixmap, x: u32| {
+        let p = pm.pixel(x, 50).unwrap();
+        [p.red(), p.green(), p.blue()]
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+    // outside: x < 30; in the group: 30..60 and, over its FX, 70..90
+    let (out, inn, over) = (Color32::from_rgb(200, 40, 0), Color32::from_rgb(0, 200, 40), Color32::from_rgb(40, 0, 200));
+    let build = |f: Filter, v: [f32; 4], grouped: bool| {
+        let mut d = Document::default();
+        bar(&mut d, -20.0, 60.0, out);
+        let a = bar(&mut d, 30.0, 60.0, inn);
+        let b = fx(&mut d, f, v);
+        let c = bar(&mut d, 70.0, 90.0, over);
+        if grouped {
+            d.group_layers(&[a, b, c], "g".into()).unwrap();
+        }
+        d
+    };
+    let Some(free) = draw(&build(Filter::Invert, [0.0; 4], false), None) else { return };
+    assert!(near(rgb(&free, 10), [55, 215, 255]), "without a group it filters all {:?}", rgb(&free, 10));
+    for bg in [None, Some(Color32::WHITE)] {
+        let pm = draw(&build(Filter::Invert, [0.0; 4], true), bg).unwrap();
+        assert!(near(rgb(&pm, 10), [200, 40, 0]), "outside kept {:?}", rgb(&pm, 10));
+        assert!(near(rgb(&pm, 45), [255, 55, 215]), "inside filtered {:?}", rgb(&pm, 45));
+        assert!(near(rgb(&pm, 80), [40, 0, 200]), "above the filter kept {:?}", rgb(&pm, 80));
+    }
+    // a blur: the bar under the group keeps its edge, the group's spreads
+    let mut d = Document::default();
+    bar(&mut d, -20.0, 30.0, out);
+    let a = bar(&mut d, 60.0, 120.0, inn);
+    let b = fx(&mut d, Filter::Blur, [10.0, 0.0, 0.0, 0.0]);
+    d.group_layers(&[a, b], "g".into()).unwrap();
+    let pm = draw(&d, None).unwrap();
+    assert_eq!(pm.pixel(36, 50).unwrap().alpha(), 0, "the edge outside stays sharp");
+    assert!(pm.pixel(54, 50).unwrap().alpha() > 10, "the edge inside spreads");
+    // an FX over everything takes the group's result
+    fx(&mut d, Filter::Invert, [0.0; 4]);
+    let pm = draw(&d, None).unwrap();
+    assert!(near(rgb(&pm, 10), [55, 215, 255]) && near(rgb(&pm, 90), [255, 55, 215]), "{:?} {:?}", rgb(&pm, 10), rgb(&pm, 90));
+    // and one that draws what is below again
+    if let Some(LayerKind::Fx(f)) = d.layers.last_mut().map(|l| &mut l.kind) {
+        *f = FxLayer { v: [4.0, 0.0, 0.0, 0.0], ..FxLayer::new(Filter::Blur) };
+    }
+    let pm = draw(&d, None).unwrap();
+    assert!(near(rgb(&pm, 10), [200, 40, 0]) && near(rgb(&pm, 90), [0, 200, 40]), "{:?} {:?}", rgb(&pm, 10), rgb(&pm, 90));
+    // the eye of a group hides its FX too
+    d.groups[0].visible = false;
+    let pm = draw(&d, None).unwrap();
+    assert_eq!(pm.pixel(90, 50).unwrap().alpha(), 0);
 }
 
 /// The colour FX filters on the GPU against values computed independently

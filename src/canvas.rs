@@ -545,7 +545,7 @@ pub fn draw_doc(
         if let LayerKind::Image(im) = &layer.kind {
             cache.touch_image(im);
         }
-        if !layer.visible || layer.opacity <= 0.0 {
+        if !doc.shows(layer) || layer.opacity <= 0.0 {
             continue;
         }
         if layer.mask_of.is_some() {

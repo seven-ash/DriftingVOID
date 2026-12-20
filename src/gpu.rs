@@ -133,6 +133,9 @@ enum Node {
     /// instead of drawing `below` again (it is empty) it takes the picture
     /// the list it is in has drawn so far on its own (`run_list`).
     Fx { fx: crate::doc::FxLayer, opacity: f32, mask: Option<MaskSpec>, below: Vec<Node>, shared: bool, view: View, map: [f32; 3], top: bool, frame: Rect, turn: f32, tick: i64 },
+    /// A group's layers drawn alone, its FX layers among them, then put down
+    /// (`Draw::Own`).
+    Own(Vec<Node>),
 }
 
 /// Where a mask lets a layer show: from the mask's tile atlas (as
@@ -1145,6 +1148,7 @@ impl Gpu {
     /// out. An FX item needs the items below it again (`prepare_fx`), so with
     /// one in the list the items are kept. True when there is one.
     fn prepare_items(&mut self, items: Vec<crate::scene::Item>, v: &View, cull: Rect, jobs: &mut Vec<(Raster, Option<Key>)>, out: &mut Vec<Node>) -> bool {
+        // (a group with FX inside draws on its own and needs nothing from here)
         if !items.iter().any(|it| matches!(it.draw, Draw::Fx { .. })) {
             for item in items.into_iter().filter(|it| it.bounds.intersects(cull)) {
                 let b = item.bounds;
@@ -1250,6 +1254,11 @@ impl Gpu {
             }
             // drawn by `prepare_items` (it needs the items below)
             Draw::Fx { .. } => {}
+            Draw::Own(items) => {
+                let mut nodes = Vec::new();
+                self.prepare_with_fx(&items, v, v.full.expand(2.0 / v.s), jobs, &mut nodes, false);
+                out.push(Node::Own(nodes));
+            }
             Draw::Projected(p) => self.projected(*p, v, out),
         }
     }
@@ -2636,6 +2645,13 @@ impl Gpu {
                 self.pass(enc, &self.cut, target, &u, &g, &o);
             }
             Node::Fx { .. } => self.run_fx(enc, nd, &[(target, true)], None, depth, ready, tw, th),
+            Node::Own(inner) => {
+                let g = self.pooled(tw, th, 2 + depth * 2);
+                self.clear_to(enc, &g, wgpu::Color::TRANSPARENT);
+                self.run_list(enc, inner, &g, depth + 1, ready, v, None);
+                let u = Uniform::new([0.0, 0.0, tw as f32, th as f32], tw, th);
+                self.pass(enc, &self.over, target, &u, &g, &self.dummy);
+            }
             Node::Masked { inner, keep, off, rect, outside } => {
                 let g = self.pooled(tw, th, 2 + depth * 2);
                 self.clear_to(enc, &g, wgpu::Color::TRANSPARENT);

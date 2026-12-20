@@ -274,6 +274,8 @@ pub enum Icon {
     Delete,
     /// A new FX layer: a four-point spark.
     Fx,
+    /// Layers into a group: a folder.
+    Group,
 }
 
 fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, col: Color32) {
@@ -294,6 +296,10 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, col: Color32) {
             p.add(Shape::closed_line(vec![c + vec2(-4.5, -4.0), c + vec2(-3.5, 6.5), c + vec2(3.5, 6.5), c + vec2(4.5, -4.0)], s));
         }
         Icon::Fx => fx_glyph(p, c, 7.0, s),
+        Icon::Group => {
+            let q = [(-6.5, -5.0), (-1.5, -5.0), (0.0, -3.0), (6.5, -3.0), (6.5, 5.5), (-6.5, 5.5)];
+            p.add(Shape::closed_line(q.map(|(x, y)| c + vec2(x, y)).to_vec(), s));
+        }
     }
 }
 
