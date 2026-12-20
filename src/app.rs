@@ -278,8 +278,10 @@ impl Drag {
     /// has to say.)
     fn edits(&self) -> bool {
         match self {
-            Drag::Pan | Drag::Scissor { .. } | Drag::Zoom { .. } | Drag::Size { .. } | Drag::Marquee { .. } | Drag::Lasso { .. } => false,
-            Drag::Move { .. }
+            Drag::Pan | Drag::Scissor { .. } | Drag::Zoom { .. } | Drag::Marquee { .. } | Drag::Lasso { .. } => false,
+            // (a selected shape's line width follows the tool's size)
+            Drag::Size { .. }
+            | Drag::Move { .. }
             | Drag::ScaleImage { .. }
             | Drag::Rotate { .. }
             | Drag::ShapePt { .. }
@@ -1080,6 +1082,8 @@ pub struct App {
     s: Settings,
 
     drag: Option<Drag>,
+    /// `modified` when the drag began.
+    drag_modified: bool,
     source: Source,
     drag_t0: f64,
     last_screen: Pos2,
@@ -1507,6 +1511,7 @@ impl App {
             sel: None,
             s: Settings::default(),
             drag: None,
+            drag_modified: false,
             source: Source::Mouse,
             drag_t0: 0.0,
             last_screen: Pos2::ZERO,
@@ -2848,6 +2853,15 @@ impl App {
             ("pen eraser", tool(Tool::Eraser, pen)),
             ("move", tool(Tool::Select, photo)),
             ("export frame", tool(Tool::Frame, None)),
+            (
+                "line width (size drag)",
+                Box::new(move |a: &mut App| {
+                    a.set_tool(Tool::Line);
+                    a.select_only(Some(line));
+                    let start = a.s.shape_width;
+                    a.drag = Some(Drag::Size { anchor: at, start, x0: at.x });
+                }),
+            ),
             ("line end", started(|| Drag::ShapePt { id: 0, which: 1 }, Some(line))),
             ("text width", started(|| Drag::TextWrap { id: 0 }, Some(text))),
             ("space mask", space(|a| a.space_mask_draw = true)),
@@ -2859,6 +2873,9 @@ impl App {
         for (name, set) in all {
             self.commit_if_idle(false);
             let (before, steps) = (look(self), self.undo.len());
+            // as if just saved: giving a drag up must not mark it changed
+            self.modified = false;
+            let was_modified = false;
             set(self);
             if self.drag.is_none() {
                 self.pointer_down(at, 1.0, none, false);
@@ -2868,10 +2885,12 @@ impl App {
                 self.pointer_move(at + vec2(40.0, 25.0) * k as f32, 1.0, none);
             }
             let moved = look(self) != before;
+            let size = self.s.shape_width;
             self.cancel_drag();
             self.commit_if_idle(false);
-            let back = look(self) == before && self.undo.len() == steps;
-            eprintln!("cancel: {name}: drag {kind}, changed {moved}, back {back}");
+            let back = look(self) == before && self.undo.len() == steps && self.modified == was_modified;
+            let size = if name.starts_with("line width") { format!(", tool size {size:.1} back to {:.1}", self.s.shape_width) } else { String::new() };
+            eprintln!("cancel: {name}: drag {kind}, changed {moved}, back {back}{size}");
         }
         eprintln!("cancel: done");
     }
@@ -3184,7 +3203,7 @@ impl App {
                 }
             }
             let w = crate::vcache::Want { path: v.path.clone(), fps: v.info.fps, size: v.info.preview_size(crate::video::PREVIEW_SIDE), range, alpha: v.info.alpha };
-            if !out.iter().any(|o| o.path == w.path) {
+            if !out.contains(&w) {
                 out.push(w);
             }
         }
@@ -6339,10 +6358,24 @@ impl App {
         // selected, and nothing waits to be written into it
         let mask = self.mask_rect.take().map(|m| m.0);
         self.mask_cut = false;
-        if !self.drag.take().is_some_and(|d| d.edits()) {
+        let Some(drag) = self.drag.take() else { return };
+        match drag {
+            // the tool's size as it was
+            Drag::Size { start, .. } => {
+                if let Some(v) = self.tool_size_mut() {
+                    *v = start;
+                }
+            }
+            // an outline begun by this press goes with it (Esc clears it too;
+            // a second finger or the window losing focus come here only)
+            Drag::Scissor { fresh: true, .. } => self.scissor = None,
+            _ => {}
+        }
+        if !drag.edits() {
             return;
         }
         self.fresh_paint = None;
+        self.modified = self.drag_modified;
         let mut doc = self.committed.clone();
         keep_navigation(&mut doc, &self.doc);
         // videos keep the frame they show
@@ -6375,6 +6408,8 @@ impl App {
         // a change still settling (a dial just turned) is a step before this
         // drag, not part of it: giving the drag up goes back to here
         self.commit_if_idle(false);
+        // (giving the drag up leaves the document saved or not, as it was)
+        self.drag_modified = self.modified;
         self.stroke_fed = self.now;
         let xf = self.xf();
         let w = xf.s2w(sp);

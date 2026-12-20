@@ -127,9 +127,10 @@ pub struct Envelope {
 
 impl Envelope {
     pub fn at(&self, t: f64) -> f32 {
-        let x = ((t - self.t0) / self.dt).max(0.0);
+        let x = if self.dt > 0.0 { ((t - self.t0) / self.dt).max(0.0) } else { 0.0 };
+        // (`i` saturates far past the end, or at a time that is no number)
         let i = x.floor() as usize;
-        match (self.v.get(i), self.v.get(i + 1)) {
+        match (self.v.get(i), i.checked_add(1).and_then(|j| self.v.get(j))) {
             (Some(a), Some(b)) => a + (b - a) * (x - i as f64) as f32,
             (Some(a), None) => *a,
             _ => self.v.last().copied().unwrap_or(1.0),
@@ -359,6 +360,22 @@ mod tests {
         m.set(Vec::new(), None);
         assert_eq!(Arc::strong_count(&data), 1);
         assert!(!m.sounding.load(Ordering::Acquire));
+    }
+
+    /// A volume envelope asked far past its end, before its start, at a
+    /// time that is no number or with no step: its nearest value, no panic.
+    #[test]
+    fn envelope_ends() {
+        let e = Envelope { t0: 1.0, dt: 0.5, v: vec![0.2, 0.4, 0.8] };
+        assert!((e.at(1.25) - 0.3).abs() < 1e-6);
+        for t in [-5.0, f64::NEG_INFINITY] {
+            assert_eq!(e.at(t), 0.2);
+        }
+        for t in [9.0, 1e300, f64::INFINITY, f64::NAN] {
+            let v = e.at(t);
+            assert!(v == 0.8 || (t.is_nan() && v == 0.2), "{t}: {v}");
+        }
+        assert_eq!(Envelope { dt: 0.0, ..e }.at(3.0), 0.2);
     }
 
     fn ramp(rate: u32, secs: f64) -> Arc<AudioData> {

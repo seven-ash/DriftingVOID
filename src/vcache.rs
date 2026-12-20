@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::doc::Nv12;
 
 /// What one video layer needs: its file, frame rate, preview size, the
-/// frames (first, last) its clip shows, and whether it is transparent.
+/// frames (first, last) its clip shows, and whether it is transparent. A
+/// file shown by two layers has a want for each part.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Want {
     pub path: String,
@@ -127,9 +128,9 @@ fn cap() -> usize {
 fn trim(s: &mut State, need: usize, outside: bool) -> usize {
     let mut all: Vec<(bool, std::cmp::Reverse<u64>, String, u64, usize)> = Vec::new();
     for (path, c) in &s.clips {
-        let range = s.wants.iter().find(|w| &w.path == path).map(|w| w.range);
         for (&i, f) in &c.frames {
-            let shown = range.is_some_and(|(a, b)| (a..=b).contains(&i));
+            // (two layers can show two parts of one file)
+            let shown = s.wants.iter().any(|w| &w.path == path && (w.range.0..=w.range.1).contains(&i));
             if !(shown && outside) {
                 all.push((shown, std::cmp::Reverse(i.abs_diff(c.at)), path.clone(), i, f.bytes()));
             }
@@ -374,5 +375,13 @@ mod tests {
         assert_eq!(held(&s), (10..20).collect::<Vec<_>>());
         assert_eq!(trim(&mut s, 25, false), 30);
         assert_eq!((held(&s), s.bytes), ((10..17).collect::<Vec<_>>(), 70));
+        // a second layer showing frames 30..39 of the same file: those stay
+        s.wants.push(Want { range: (30, 39), ..s.wants[0].clone() });
+        if let Some(c) = s.clips.get_mut("a") {
+            c.frames.extend((28..42).map(|i| (i, frame())));
+        }
+        s.bytes += 140;
+        trim(&mut s, 1000, true);
+        assert_eq!(held(&s), (10..17).chain(30..40).collect::<Vec<_>>());
     }
 }
