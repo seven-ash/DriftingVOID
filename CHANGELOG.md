@@ -3,6 +3,29 @@
 Releases of Drifting VOID. Each release has its installer on the
 [releases page](https://github.com/seven-ash/DriftingVOID/releases).
 
+## 1.2.1.R — 2026-12-21
+
+### Fixed
+- `Ctrl+Shift+C` did nothing; it copies the area to the clipboard again.
+- The scissors followed the picture from before the playhead, a video's
+  frame or a dial had changed it.
+- Giving up a drag with `Esc` now undoes every kind of drag (walls, the
+  3D space's mask, reference and tape, line ends, text width, pen
+  erasing), leaves no empty undo step, and keeps the document marked as
+  saved if it was.
+- A size change with `Ctrl`+drag can be cancelled with `Esc` or a right
+  click, and is cancelled when the window loses focus (`Ctrl+Esc` opens
+  the Start menu, so the `Esc` never reached the app).
+- Results of slow work (imported files, selections) no longer land while a
+  name or text is being typed or a list item dragged, and no longer wait
+  for the next mouse move after a question closes.
+- Sound playback no longer stalls the window while starting or stopping,
+  and decoding a long sound uses half the memory.
+- The video cache gives memory back when the system runs short, and two
+  layers showing two parts of one video both play from memory.
+- Very long texts lay out quickly; motion blur keeps the picture's last
+  row and column.
+
 ## 1.2.0.R — 2026-12-21
 
 ### Added
