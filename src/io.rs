@@ -44,6 +44,39 @@ pub fn load_image_file(path: &Path) -> Result<ImageSource, String> {
     decode_image(bytes, path.extension().and_then(|e| e.to_str())).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A file read for the document, not in it yet.
+pub enum Import {
+    /// (decoded later, for the timeline)
+    Sound(std::path::PathBuf),
+    /// With its first frame.
+    Video { path: std::path::PathBuf, info: crate::video::VideoInfo, src: ImageSource },
+    Photo { name: String, src: ImageSource },
+}
+
+/// Reads a photo, video or sound file (slow: on a worker).
+pub fn import_file(p: std::path::PathBuf) -> Result<Import, String> {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if crate::audio::AUDIO_EXTS.contains(&ext.as_str()) {
+        return Ok(Import::Sound(p));
+    }
+    // an animated GIF is a video (a clip on the timeline, looping); a
+    // still one is a photo
+    let animated_gif = crate::video::is_gif(&p) && crate::video::probe(&p).is_ok_and(|i| i.duration > i.frame_len() * 1.5);
+    if crate::video::VIDEO_EXTS.contains(&ext.as_str()) || animated_gif {
+        let read = || {
+            let info = crate::video::probe(&p)?;
+            let img = crate::video::frame_at(&p, 0.0, info.preview_size(crate::video::PREVIEW_SIDE))?;
+            Ok::<_, String>((info, img))
+        };
+        let (info, img) = read().map_err(|e| format!("{}: {e}", p.display()))?;
+        let src = ImageSource { id: next_rev(), rgba: Arc::new(img), encoded: Arc::new(Vec::new()), ext: "png".into(), logical: Some([info.width, info.height]), nv12: None };
+        return Ok(Import::Video { path: p, info, src });
+    }
+    let src = load_image_file(&p)?;
+    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or(crate::i18n::tr("사진")).to_string();
+    Ok(Import::Photo { name, src })
+}
+
 pub fn image_from_rgba(img: image::RgbaImage) -> ImageSource {
     let mut png = Vec::new();
     let _ = image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png);

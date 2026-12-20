@@ -14,6 +14,7 @@ use crate::theme::{self, GlassTip, ACCENT, ACCENT_INK, FILL_1, FILL_2, FILL_3, I
 use crate::doc::*;
 use crate::raster::{BrushParams, RasterLayer};
 use crate::vector::{VStroke, radius_for};
+use crate::work::Lane;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -752,22 +753,35 @@ struct MapView {
     mask: Vec<bool>,
 }
 
+/// The colour a map is about (OKHSV), with what every point is compared to.
+struct MapRef {
+    hsv: (f32, f32, f32),
+    lch: (f32, f32, f32),
+    lab: [f32; 3],
+}
+
+impl MapRef {
+    fn new(r: (f32, f32, f32)) -> Self {
+        Self { hsv: r, lch: crate::okhsv::lch_of(crate::okhsv::to_rgb(r.0, r.1, r.2), r.0), lab: crate::okhsv::to_oklab(r.0, r.1, r.2) }
+    }
+}
+
 impl GamutMap {
     const W: usize = 132;
     const H: usize = 132;
 
     /// Colour at a plane point and whether it belongs to the matching set.
     /// Out-of-gamut points return a clamped ghost colour and `false`.
-    fn eval(self, r: (f32, f32, f32), lch: (f32, f32, f32), x: f32, y: f32) -> (Color32, bool) {
+    fn eval(self, r: &MapRef, x: f32, y: f32) -> (Color32, bool) {
         let h = x.rem_euclid(1.0);
         let t = (1.0 - y).clamp(0.0, 1.0);
         match self {
-            GamutMap::Value => crate::okhsv::oklch(lch.0, t * MAX_C, h),
-            GamutMap::Chroma => crate::okhsv::oklch(t, lch.1, h),
+            GamutMap::Value => crate::okhsv::oklch(r.lch.0, t * MAX_C, h),
+            GamutMap::Chroma => crate::okhsv::oklch(t, r.lch.1, h),
             GamutMap::Near => {
-                let c = crate::okhsv::to_rgb(h, t, r.2);
-                let a = crate::okhsv::to_oklab(r.0, r.1, r.2);
-                let b = crate::okhsv::to_oklab(h, t, r.2);
+                let c = crate::okhsv::to_rgb(h, t, r.hsv.2);
+                let a = r.lab;
+                let b = crate::okhsv::to_oklab(h, t, r.hsv.2);
                 let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
                 (c, (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() < 0.12)
             }
@@ -791,18 +805,14 @@ impl GamutMap {
     /// around, so a region crossing its side edges stays one region.
     fn sample(self, r: (f32, f32, f32), win: Win, w: usize, h: usize) -> (Vec<Color32>, Vec<bool>) {
         let wrap = win.x1 - win.x0 >= 0.999;
-        let lch = crate::okhsv::lch_of(crate::okhsv::to_rgb(r.0, r.1, r.2), r.0);
-        let mut cols = Vec::with_capacity(w * h);
-        let mut raw = Vec::with_capacity(w * h);
-        for j in 0..h {
-            for i in 0..w {
-                let x = win.x0 + (i as f32 + 0.5) / w as f32 * (win.x1 - win.x0);
-                let y = win.y0 + (j as f32 + 0.5) / h as f32 * (win.y1 - win.y0);
-                let (c, k) = self.eval(r, lch, x, y);
-                cols.push(c);
-                raw.push(k);
-            }
-        }
+        let at = MapRef::new(r);
+        let (cols, raw): (Vec<Color32>, Vec<bool>) = crate::segment::par_map(w * h, 1024, |k| {
+            let x = win.x0 + ((k % w) as f32 + 0.5) / w as f32 * (win.x1 - win.x0);
+            let y = win.y0 + ((k / w) as f32 + 0.5) / h as f32 * (win.y1 - win.y0);
+            self.eval(&at, x, y)
+        })
+        .into_iter()
+        .unzip();
         let (rx, ry) = self.plane((win.x0 + win.x1) * 0.5, r);
         let ci = (((rx - win.x0) / (win.x1 - win.x0) * w as f32) as isize).clamp(0, w as isize - 1) as usize;
         let cj = (((ry - win.y0) / (win.y1 - win.y0) * h as f32) as isize).clamp(0, h as isize - 1) as usize;
@@ -910,8 +920,7 @@ impl GamutMap {
 
     /// Colour picked at a plane point, as OKHSV.
     fn pick(self, r: (f32, f32, f32), x: f32, y: f32) -> (f32, f32, f32) {
-        let lch = crate::okhsv::lch_of(crate::okhsv::to_rgb(r.0, r.1, r.2), r.0);
-        let (c, _) = self.eval(r, lch, x, y);
+        let (c, _) = self.eval(&MapRef::new(r), x, y);
         crate::okhsv::from_rgb(c, x.rem_euclid(1.0))
     }
 
@@ -1128,7 +1137,8 @@ pub struct App {
     /// Turning the light on the compass: space, light before, part, last pointer.
     light_drag: Option<(u64, crate::persp::Light, crate::view3d::CompassPart, Pos2)>,
     /// An image export running on a worker thread (its status line when done).
-    img_job: Option<std::sync::mpsc::Receiver<String>>,
+    /// Slow work off this thread (`work.rs`).
+    work: crate::work::Works<App>,
     nav3d: Option<crate::view3d::Nav>,
     /// When the current pen or brush stroke last got a pen sample (it catches
     /// up once the pen has rested a little).
@@ -1241,6 +1251,14 @@ pub struct App {
     loupe_tex: Option<(egui::TextureHandle, [f32; 3])>,
     /// The edge loupe's picture: (texture, target x, y, zoom, edge map on).
     edge_tex: Option<(egui::TextureHandle, [f32; 4])>,
+    /// The edge view being worked out.
+    /// DV_LATE: when the work began, the longest frame since, frames.
+    late: Option<(std::time::Instant, f64, u32)>,
+    edge_rx: Option<std::sync::mpsc::Receiver<(egui::ColorImage, [f32; 4])>>,
+    /// The scissors' edge map made ahead round the pointer (mask, `doc_rev`,
+    /// the map), and the one being made.
+    scissor_pre: Option<(LayerId, u64, Arc<crate::segment::EdgeMap>)>,
+    scissor_rx: Option<ScissorAhead>,
     middle_moved: bool,
     input_log: std::collections::VecDeque<String>,
     show_log: bool,
@@ -1312,30 +1330,27 @@ impl LineCands {
     }
 }
 
+/// A scissors edge map being made on a thread (`App::scissor_ahead`), and
+/// the part of the canvas it will cover.
+struct ScissorAhead {
+    mid: LayerId,
+    rev: u64,
+    cell: f32,
+    reg: Rect,
+    rx: std::sync::mpsc::Receiver<crate::segment::EdgeMap>,
+}
+
 /// `export::render` on the canvas's GPU renderer when there is one (its
 /// photos, masks and 3D layers are already there), else on the CPU.
 fn render_region(cg: &mut Option<CanvasGpu>, doc: &Document, region: Rect, scale: f32, bg: Option<Color32>) -> Result<tiny_skia::Pixmap, String> {
-    render_region_for(cg, doc, region, scale, bg, false)
-}
-
-/// As `render_region`; `output`: the picture leaves the app (the clipboard),
-/// so one with FX layers fails rather than come from the CPU without them
-/// (the tools that only look at the picture take it either way).
-fn render_region_for(cg: &mut Option<CanvasGpu>, doc: &Document, region: Rect, scale: f32, bg: Option<Color32>, output: bool) -> Result<tiny_skia::Pixmap, String> {
-    let mut why = crate::i18n::tr("GPU 사용 불가").to_string();
     if let Some(cg) = cg.as_mut() {
         if std::env::var_os("DV_CPU_EXPORT").is_none() {
             let g = &mut cg.gpu;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.render_aside(doc, region, scale, bg)));
-            match r {
-                Ok(Ok(pm)) => return Ok(pm),
-                Ok(Err(e)) => why = e,
-                Err(_) => {}
+            if let Ok(Ok(pm)) = r {
+                return Ok(pm);
             }
         }
-    }
-    if output && doc.has_fx() {
-        return Err(crate::gpu::fx_needs_gpu(&why));
     }
     crate::export::render(doc, region, scale, bg)
 }
@@ -1520,7 +1535,7 @@ impl App {
             view3d: None,
             modal3d: None,
             light_drag: None,
-            img_job: None,
+            work: crate::work::Works::new(cc.egui_ctx.clone(), |app| app.status = crate::i18n::tr("작업 실패").into()),
             nav3d: None,
             stroke_fed: 0.0,
             tab_t0: None,
@@ -1586,6 +1601,10 @@ impl App {
             rec_pts: Vec::new(),
             loupe_tex: None,
             edge_tex: None,
+            late: None,
+            edge_rx: None,
+            scissor_pre: None,
+            scissor_rx: None,
             middle_moved: false,
             input_log: Default::default(),
             show_log: false,
@@ -1811,6 +1830,7 @@ impl App {
                 if std::env::var_os("DV_LINE_FIND").is_some() {
                     // 선 찾기 at start; DV_LINE_AUTO=1 then presses 자동 선택
                     app.find_lines();
+                    app.finish_work(None);
                     if std::env::var_os("DV_LINE_AUTO").is_some() {
                         app.auto_pick_lines();
                     }
@@ -1945,6 +1965,7 @@ impl App {
             // files to bring in at start (screenshots); DV_PLAY=1 also plays a video
             let paths: Vec<PathBuf> = v.split(';').map(PathBuf::from).collect();
             app.import_paths(paths, Pos2::ZERO);
+            app.finish_work(None);
             if std::env::var_os("DV_PLAY").is_some() {
                 if let Some(id) = app.sel {
                     app.video_play(id, true);
@@ -2065,6 +2086,7 @@ impl App {
                         app.canvas_rect = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
                         let _ = xf;
                         app.wand_fill(mid, pos2(c[0], c[1]), true);
+                        app.finish_work(None);
                         eprintln!("wand: {}", app.status);
                     }
                 }
@@ -2075,6 +2097,7 @@ impl App {
                         }
                         let t0 = std::time::Instant::now();
                         app.grabcut_fill(mid, Rect::from_center_size(pos2(c[0] - 640.0, c[1]), vec2(500.0, 500.0)), true);
+                        app.finish_work(None);
                         eprintln!("grabcut: {} in {:?}", app.status, t0.elapsed());
                     }
                 }
@@ -2111,6 +2134,7 @@ impl App {
                             eprintln!("outline: {} pts, {} sig, sig min {:.2} max {:.2} mean {:.2}", sc.pts.len(), sc.sig.len(), fin.iter().fold(f32::MAX, |a, b| a.min(*b)), fin.iter().fold(0.0f32, |a, b| a.max(*b)), fin.iter().sum::<f32>() / fin.len().max(1) as f32);
                         }
                         app.scissor_close(std::env::var_os("DV_SCISSOR_CUT").is_some());
+                        app.finish_work(None);
                         eprintln!("scissor: {} in {:?}", app.status, t0.elapsed());
                         // DV_SCISSOR_ROW="y,x0,x1" (photo pixels): the mask's coverage along that row
                         if let (Ok(v), Some(im)) = (std::env::var("DV_SCISSOR_ROW"), app.doc.layers.iter().find_map(|l| match &l.kind {
@@ -2582,6 +2606,9 @@ impl App {
         self.scrub_gen.clear();
         self.scrub_floor = self.scrub_seq;
         crate::oledrop::new_document();
+        self.work.leave();
+        self.scissor_pre = None;
+        self.scissor_rx = None;
         self.scrub_shown.clear();
         self.tl_arm = None;
         self.tl_drag = None;
@@ -2677,45 +2704,87 @@ impl App {
         id
     }
 
+    /// DV_LATE=grabcut|wand|lines|copy|import:path: that work started at frame
+    /// 90, and how long the longest frame was until it had landed (does the
+    /// interface go on meanwhile?).
+    fn late_work(&mut self, ctx: &egui::Context, t0: std::time::Instant) {
+        let Ok(what) = std::env::var("DV_LATE") else { return };
+        ctx.request_repaint();
+        if self.frames == 90 {
+            let start = std::time::Instant::now();
+            let c = self.view_center_world();
+            match (what.as_str(), self.sel) {
+                ("grabcut", Some(mid)) => self.grabcut_fill(mid, Rect::from_center_size(pos2(-640.0, 0.0), vec2(500.0, 500.0)), true),
+                ("wand", Some(mid)) => self.wand_fill(mid, c, true),
+                ("lines", _) => self.find_lines(),
+                ("copy", _) => self.quick_copy(),
+                (w, _) => self.import_paths(w.trim_start_matches("import:").split(';').map(PathBuf::from).collect(), c),
+            }
+            self.late = Some((start, start.elapsed().as_secs_f64() * 1000.0, 0));
+            eprintln!("late: {what} handed over in {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+            return;
+        }
+        let Some((start, most, n)) = self.late.as_mut() else { return };
+        *most = most.max(t0.elapsed().as_secs_f64() * 1000.0);
+        *n += 1;
+        if !self.work.busy(None) {
+            eprintln!("late: {what} done after {:.0} ms, {n} frames, longest {most:.1} ms · {}", start.elapsed().as_secs_f64() * 1000.0, self.status);
+            self.late = None;
+        }
+    }
+
+    /// Waits for the work under way (on one lane, or all) and takes it in:
+    /// before the app closes, and for the scenes set up at start.
+    fn finish_work(&mut self, lane: Option<Lane>) {
+        loop {
+            while let Some(done) = self.work.next(lane == Some(Lane::Out)) {
+                done(self);
+            }
+            if !self.work.busy(lane) {
+                return;
+            }
+            self.work.wait();
+        }
+    }
+
+    /// Files into the document: read on a worker, then placed side by side
+    /// from `at` on, in one step.
     fn import_paths(&mut self, paths: Vec<PathBuf>, at: Pos2) {
+        // a project among them opens, and the document is left
+        if let Some(p) = paths.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("void"))) {
+            self.request(Pending::Open(Some(p.clone())));
+            return;
+        }
+        self.status = crate::i18n::tr("불러오는 중…").into();
+        self.work.run(Lane::Import, move || {
+            let got: Vec<_> = paths.into_iter().map(crate::io::import_file).collect();
+            Box::new(move |app| app.place_imports(got, at))
+        });
+    }
+
+    fn place_imports(&mut self, got: Vec<Result<crate::io::Import, String>>, at: Pos2) {
+        use crate::io::Import;
         let mut pos = at;
         let mut errs = Vec::new();
         let mut n = 0;
-        for p in paths {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if ext == "void" {
-                self.request(Pending::Open(Some(p)));
-                return;
-            }
-            if crate::audio::AUDIO_EXTS.contains(&ext.as_str()) {
-                self.add_audio(&p, pos);
-                pos += vec2(crate::doc::AudioLayer::SIZE * 1.5, 0.0);
-                n += 1;
-                continue;
-            }
-            // an animated GIF is a video (a clip on the timeline, looping); a
-            // still one is a photo
-            let animated_gif = crate::video::is_gif(&p) && crate::video::probe(&p).is_ok_and(|i| i.duration > i.frame_len() * 1.5);
-            if crate::video::VIDEO_EXTS.contains(&ext.as_str()) || animated_gif {
-                match self.add_video(&p, pos) {
-                    Ok(w) => {
-                        pos += vec2(w * 0.5 + 40.0, 0.0);
-                        n += 1;
-                    }
-                    Err(e) => errs.push(format!("{}: {e}", p.display())),
+        for f in got {
+            pos.x += match f {
+                Ok(Import::Sound(p)) => {
+                    self.add_audio(&p, pos);
+                    crate::doc::AudioLayer::SIZE * 1.5
                 }
-                continue;
-            }
-            match crate::io::load_image_file(&p) {
-                Ok(src) => {
+                Ok(Import::Video { path, info, src }) => self.add_video(&path, info, src, pos) * 0.5 + 40.0,
+                Ok(Import::Photo { name, src }) => {
                     let w = src.size().x;
-                    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or(crate::i18n::tr("사진")).to_string();
                     self.add_image(src, name, pos);
-                    pos += vec2(w * 0.5 + 40.0, 0.0);
-                    n += 1;
+                    w * 0.5 + 40.0
                 }
-                Err(e) => errs.push(e),
-            }
+                Err(e) => {
+                    errs.push(e);
+                    continue;
+                }
+            };
+            n += 1;
         }
         self.status = if errs.is_empty() {
             crate::i18n::trf("{}개 불러옴", &[format!("{n}")])
@@ -2738,29 +2807,35 @@ impl App {
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or(crate::i18n::tr("사진")).to_string();
                 let needs_file = ext == "void" || ext == "gif" || crate::video::VIDEO_EXTS.contains(&ext.as_str()) || crate::audio::AUDIO_EXTS.contains(&ext.as_str());
+                self.status = crate::i18n::tr("불러오는 중…").into();
                 if !needs_file {
-                    match crate::io::decode_image(bytes, Some(&ext)) {
-                        Ok(src) => {
-                            self.add_image(src, stem, at);
-                            self.status = crate::i18n::trf("{}개 불러옴", &[format!("1")]);
-                        }
-                        // a link to something that isn't a picture: the link as text
-                        Err(_) if url.is_some() => self.take_drop(Dropped::Text(url.unwrap()), at),
-                        Err(e) => self.status = crate::i18n::trf("불러오기 실패: {}", &[format!("{name}: {e}")]),
-                    }
+                    self.work.run(Lane::Import, move || {
+                        let got = crate::io::decode_image(bytes, Some(&ext));
+                        Box::new(move |app| match got {
+                            Ok(src) => {
+                                app.add_image(src, stem, at);
+                                app.status = crate::i18n::trf("{}개 불러옴", &[format!("1")]);
+                            }
+                            // a link to something that isn't a picture: the link as text
+                            Err(_) if url.is_some() => app.take_drop(Dropped::Text(url.unwrap()), at),
+                            Err(e) => app.status = crate::i18n::trf("불러오기 실패: {}", &[format!("{name}: {e}")]),
+                        })
+                    });
                     return;
                 }
-                let dir = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("DriftingVOID").join("drops"));
-                let saved = dir.and_then(|d| {
-                    std::fs::create_dir_all(&d).ok()?;
-                    let safe: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
-                    let p = d.join(format!("{}-{safe}", next_rev()));
-                    std::fs::write(&p, &bytes).ok().map(|_| p)
+                self.work.run(Lane::Import, move || {
+                    let dir = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("DriftingVOID").join("drops"));
+                    let saved = dir.and_then(|d| {
+                        std::fs::create_dir_all(&d).ok()?;
+                        let safe: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+                        let p = d.join(format!("{}-{safe}", next_rev()));
+                        std::fs::write(&p, &bytes).ok().map(|_| p)
+                    });
+                    Box::new(move |app| match saved {
+                        Some(p) => app.import_paths(vec![p], at),
+                        None => app.status = crate::i18n::trf("불러오기 실패: {}", &[name]),
+                    })
                 });
-                match saved {
-                    Some(p) => self.import_paths(vec![p], at),
-                    None => self.status = crate::i18n::trf("불러오기 실패: {}", &[name]),
-                }
             }
             Dropped::Text(t) => {
                 let t = t.replace("\r\n", "\n");
@@ -2777,20 +2852,18 @@ impl App {
         }
     }
 
-    /// A video comes in as an image layer showing its first frame.
-    fn add_video(&mut self, p: &std::path::Path, at: Pos2) -> Result<f32, String> {
-        let info = crate::video::probe(p)?;
-        let size = info.preview_size(crate::video::PREVIEW_SIDE);
-        let img = crate::video::frame_at(p, 0.0, size)?;
-        let src = ImageSource { id: next_rev(), rgba: Arc::new(img), encoded: Arc::new(Vec::new()), ext: "png".into(), logical: Some([info.width, info.height]), nv12: None };
+    /// A video comes in as an image layer showing its first frame (`src`);
+    /// its width.
+    fn add_video(&mut self, p: &std::path::Path, info: crate::video::VideoInfo, src: ImageSource, at: Pos2) -> f32 {
         let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or(crate::i18n::tr("영상")).to_string();
+        let w = info.width as f32;
         let id = self.add_image(src, name, at);
         if let Some(LayerKind::Image(im)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
             // GIFs loop, as everywhere they are shown
             let looping = crate::video::is_gif(p);
-            im.video = Some(VideoRef { path: p.to_string_lossy().into(), info: info.clone(), time: 0.0, speed: 1.0, looping, mute: false, volume: 1.0, slot: next_rev() });
+            im.video = Some(VideoRef { path: p.to_string_lossy().into(), info, time: 0.0, speed: 1.0, looping, mute: false, volume: 1.0, slot: next_rev() });
         }
-        Ok(info.width as f32)
+        w
     }
 
     fn video_of(&self, id: LayerId) -> Option<VideoRef> {
@@ -2903,24 +2976,29 @@ impl App {
         let Some(l) = self.doc.get(id).cloned() else { return };
         let LayerKind::Image(im) = &l.kind else { return };
         let Some(v) = &im.video else { return };
-        match crate::video::frame_at(std::path::Path::new(&v.path), v.time, (v.info.width, v.info.height)) {
-            Ok(img) => {
-                let mut nl = l.clone();
-                nl.id = self.doc.new_id();
-                nl.name = format!("{} {}", l.name, crate::video::timecode(v.time));
-                if let LayerKind::Image(nim) = &mut nl.kind {
-                    nim.src = crate::io::image_from_rgba(img);
-                    nim.video = None;
+        let (path, time, size) = (PathBuf::from(&v.path), v.time, (v.info.width, v.info.height));
+        self.status = crate::i18n::tr("프레임 읽는 중…").into();
+        self.work.run(Lane::Import, move || {
+            let got = crate::video::frame_at(&path, time, size).map(crate::io::image_from_rgba);
+            Box::new(move |app| match got {
+                Ok(src) => {
+                    let mut nl = l;
+                    nl.id = app.doc.new_id();
+                    nl.name = format!("{} {}", nl.name, crate::video::timecode(time));
+                    if let LayerKind::Image(nim) = &mut nl.kind {
+                        nim.src = src;
+                        nim.video = None;
+                    }
+                    let idx = app.doc.index_of(id).map_or(app.doc.layers.len(), |i| i + 1);
+                    let nid = nl.id;
+                    app.doc.layers.insert(idx, nl);
+                    app.select_only(Some(nid));
+                    app.status = crate::i18n::tr("프레임 → 사진 레이어").into();
+                    app.mark();
                 }
-                let idx = self.doc.index_of(id).map_or(self.doc.layers.len(), |i| i + 1);
-                let nid = nl.id;
-                self.doc.layers.insert(idx, nl);
-                self.select_only(Some(nid));
-                self.status = crate::i18n::tr("프레임 → 사진 레이어").into();
-                self.mark();
-            }
-            Err(e) => self.status = crate::i18n::trf("프레임 읽기 실패: {}", &[format!("{e}")]),
-        }
+                Err(e) => app.status = crate::i18n::trf("프레임 읽기 실패: {}", &[format!("{e}")]),
+            })
+        });
     }
 
     /// The video cache's list: every video layer, the frames its clip shows
@@ -3087,22 +3165,6 @@ impl App {
         if !self.playing.is_empty() {
             ctx.request_repaint();
         }
-    }
-
-    /// The document with every video layer showing its frame at full resolution
-    /// (export, clipboard).
-    fn export_doc(&self) -> crate::doc::Document {
-        let mut d = self.doc.clone();
-        for l in &mut d.layers {
-            if let LayerKind::Image(im) = &mut l.kind {
-                if let Some(v) = &im.video {
-                    if let Ok(img) = crate::video::frame_at(std::path::Path::new(&v.path), v.time, (v.info.width, v.info.height)) {
-                        im.src = ImageSource { id: next_rev(), rgba: Arc::new(img), encoded: Arc::new(Vec::new()), ext: "png".into(), logical: None, nv12: None };
-                    }
-                }
-            }
-        }
-        d
     }
 
     // ------------------------------------------------------------ timeline
@@ -3364,6 +3426,47 @@ impl App {
         self.mark();
     }
 
+    /// A selection tool's work on a worker: `work` makes the patch from the
+    /// picture taken here, and it is written into the mask as it is by then.
+    /// `said`: the status line with it done.
+    fn run_patch(&mut self, mid: LayerId, said: &'static str, busy: &'static str, work: impl FnOnce() -> crate::pick::Patch + Send + 'static) {
+        let map = self.mask_space(mid);
+        let Some(l) = self.doc.get(mid) else { return };
+        let LayerKind::Raster(r) = &l.kind else { return };
+        let to = crate::pick::Target { mask: mid, res: l.mask_res, pose: l.mask_pose, map, base: r.clone() };
+        self.status = crate::i18n::tr(busy).into();
+        self.work.run(Lane::Pick, move || Self::write_patch(to, Arc::new(work()), said));
+    }
+
+    /// On the worker: the patch written into a copy of the mask.
+    fn write_patch(mut to: crate::pick::Target, p: Arc<crate::pick::Patch>, said: &'static str) -> crate::work::Apply<Self> {
+        use crate::pick::Since;
+        let mut m = to.base.clone();
+        let n = p.write(&mut m, to.map);
+        Box::new(move |app| {
+            let Some(l) = app.doc.get_mut(to.mask).filter(|l| l.mask_of.is_some() && !l.locked) else { return };
+            let since = to.since(l);
+            let LayerKind::Raster(r) = &mut l.kind else { return };
+            match since {
+                Since::Same => {
+                    *r = m;
+                    app.status = crate::i18n::trf(said, &[format!("{n}"), if p.on { crate::i18n::tr("가림") } else { crate::i18n::tr("되살림") }.to_string()]);
+                    app.mark();
+                }
+                Since::Painted => {
+                    to.base = r.clone();
+                    app.work.run(Lane::Pick, move || Self::write_patch(to, p, said));
+                }
+                Since::Moved => app.status = crate::i18n::tr("그사이 마스크가 바뀜 · 다시 선택").into(),
+            }
+        })
+    }
+
+    /// 다듬기 and 넓힘 as the selection tools take them.
+    fn pick_edge(&self) -> crate::pick::Edge {
+        crate::pick::Edge { grow: self.s.mask_grow.round() as i32, refine: self.s.mask_refine.round() as usize }
+    }
+
     /// Automatic selection: renders what lies under the masked layer at full canvas
     /// resolution (one pixel per mask pixel) around `w`, takes the connected region
     /// of similar colour, softens its edge with a guided filter (the picture as the
@@ -3387,115 +3490,11 @@ impl App {
         let lim = Rect::from_center_size(w, vec2(SIDE, SIDE));
         let reg = view.expand(64.0).intersect(lim);
         let reg = Rect::from_min_max(reg.min.floor(), reg.max.ceil());
-        let Some(d) = self.trace_doc(mid) else { return Default::default() };
+        let Some(d) = self.trace_doc(mid) else { return };
         let Ok(pm) = render_region(&mut self.cgpu, &d, reg, 1.0, Some(Color32::BLACK)) else { return };
-        let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-        let px = pm.data();
-        let rgb = |x: i32, y: i32| {
-            let i = ((y * pw + x) * 4) as usize;
-            [px[i] as f32, px[i + 1] as f32, px[i + 2] as f32]
-        };
-        let sx = ((w.x - reg.min.x) as i32).clamp(0, pw - 1);
-        let sy = ((w.y - reg.min.y) as i32).clamp(0, ph - 1);
-        let seed = rgb(sx, sy);
         let tol = self.s.wand_tol / 100.0 * 255.0 * 1.732;
-        let mut hit = vec![false; (pw * ph) as usize];
-        let mut stack = vec![(sx, sy)];
-        hit[(sy * pw + sx) as usize] = true;
-        let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
-        while let Some((x, y)) = stack.pop() {
-            for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
-                if nx < 0 || ny < 0 || nx >= pw || ny >= ph {
-                    continue;
-                }
-                let j = (ny * pw + nx) as usize;
-                if hit[j] {
-                    continue;
-                }
-                let c = rgb(nx, ny);
-                let dd = ((c[0] - seed[0]).powi(2) + (c[1] - seed[1]).powi(2) + (c[2] - seed[2]).powi(2)).sqrt();
-                if dd <= tol {
-                    hit[j] = true;
-                    stack.push((nx, ny));
-                    x0 = x0.min(nx);
-                    y0 = y0.min(ny);
-                    x1 = x1.max(nx);
-                    y1 = y1.max(ny);
-                }
-            }
-        }
-        // guided filter over the region's box (plus a margin), guide = luminance
-        let r = (self.s.mask_refine.round() as i32 + self.s.mask_grow.abs().round() as i32).max(1);
-        let (bx0, by0) = ((x0 - 2 * r).max(0), (y0 - 2 * r).max(0));
-        let (bx1, by1) = ((x1 + 2 * r + 1).min(pw), (y1 + 2 * r + 1).min(ph));
-        let (bw, bh) = ((bx1 - bx0) as usize, (by1 - by0) as usize);
-        let mut gi = vec![0f32; bw * bh];
-        let mut gp = vec![0f32; bw * bh];
-        for y in 0..bh {
-            for x in 0..bw {
-                let (ix, iy) = (bx0 + x as i32, by0 + y as i32);
-                let c = rgb(ix, iy);
-                gi[y * bw + x] = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255.0;
-                gp[y * bw + x] = if hit[(iy * pw + ix) as usize] { 1.0 } else { 0.0 };
-            }
-        }
-        let n = self.mask_soft_write(mid, (reg.min.x as i32 + bx0, reg.min.y as i32 + by0), bw, bh, &gi, &gp, on);
-        self.status = crate::i18n::trf("자동 선택 · {} px {}", &[format!("{n}"), format!("{}", if on { crate::i18n::tr("가림") } else { crate::i18n::tr("되살림") })]);
-        self.mark();
-    }
-
-    /// Writes a hard 0/1 selection into a mask with a soft edge: a guided filter
-    /// (guide = luminance) snaps it to the picture, then the edge band is narrowed
-    /// so it does not spill over the boundary. `origin` is the world pixel of (0,0).
-    #[allow(clippy::too_many_arguments)]
-    fn mask_soft_write(&mut self, mid: LayerId, origin: (i32, i32), bw: usize, bh: usize, gi: &[f32], gp: &[f32], on: bool) -> usize {
-        // grow or shrink the hard selection first (closes hairline gaps along edges)
-        let g = self.s.mask_grow.round() as i32;
-        let mut hard = gp.to_vec();
-        if g != 0 {
-            let grow = g > 0;
-            for _ in 0..g.abs() {
-                let src = hard.clone();
-                for y in 0..bh {
-                    for x in 0..bw {
-                        let mut v = src[y * bw + x];
-                        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
-                            let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                            if nx < 0 || ny < 0 || nx >= bw as i32 || ny >= bh as i32 {
-                                continue;
-                            }
-                            let n = src[ny as usize * bw + nx as usize];
-                            v = if grow { v.max(n) } else { v.min(n) };
-                        }
-                        hard[y * bw + x] = v;
-                    }
-                }
-            }
-        }
-        let rad = self.s.mask_refine.round() as usize;
-        let q = if rad == 0 { hard } else { guided_filter(gi, &hard, bw, bh, rad, 1e-3) };
-        let sharpen = rad > 0;
-        let vals: Vec<f32> = q.iter().map(|v| if sharpen { ((v - 0.5) * 2.5 + 0.5).clamp(0.0, 1.0) } else { *v }).collect();
-        let space = self.mask_space(mid);
-        let Some(LayerKind::Raster(m)) = self.doc.get_mut(mid).map(|l| &mut l.kind) else { return 0 };
-        if let Some(map) = space {
-            return write_grid_mapped(m, map, origin, bw, bh, &vals, on);
-        }
-        let mut n = 0usize;
-        for y in 0..bh {
-            for x in 0..bw {
-                let v = vals[y * bw + x];
-                if v < 0.02 {
-                    continue;
-                }
-                let (wx, wy) = (origin.0 + x as i32, origin.1 + y as i32);
-                let old = m.alpha_at_world(pos2(wx as f32 + 0.5, wy as f32 + 0.5)) as f32 / 255.0;
-                let nv = if on { old.max(v) } else { old * (1.0 - v) };
-                m.set_alpha_world(wx, wy, (nv * 255.0).round() as u8);
-                n += 1;
-            }
-        }
-        n
+        let e = self.pick_edge();
+        self.run_patch(mid, crate::i18n::k!("자동 선택 · {} px {}"), crate::i18n::k!("자동 선택 계산 중…"), move || crate::pick::similar(&pm, reg, w, tol, e, on));
     }
 
     /// The edge map of what lies under the masked layer around `at`: the one
@@ -3507,12 +3506,61 @@ impl App {
         }
         // a photo mask is searched on its photo's own pixels
         let cell = self.mask_space(mid).map_or(1.0, |m| m.s);
+        let now = self.doc_rev;
+        let fits = |m: LayerId, rev: u64, c: f32| m == mid && rev == now && (c - cell).abs() <= cell * 1e-6;
+        // made ahead round the pointer, or about to be
+        if self.scissor_rx.as_ref().is_some_and(|a| fits(a.mid, a.rev, a.cell) && a.reg.shrink(SCISSOR_MARGIN * cell).contains(at)) {
+            self.scissor_pre = self.scissor_rx.take().and_then(|a| Some((a.mid, a.rev, Arc::new(a.rx.recv().ok()?))));
+        }
+        if let Some((.., m)) = self.scissor_pre.as_ref().filter(|(i, rev, m)| fits(*i, *rev, m.cell) && m.holds(at, SCISSOR_MARGIN)) {
+            return Some(m.clone());
+        }
+        let (pm, reg) = self.scissor_picture(mid, at, cell)?;
+        Some(Arc::new(crate::segment::EdgeMap::new(pm.data(), pm.width() as usize, pm.height() as usize, reg.min, cell)))
+    }
+
+    /// The picture an edge map round `at` is made from, and where it is.
+    fn scissor_picture(&mut self, mid: LayerId, at: Pos2, cell: f32) -> Option<(tiny_skia::Pixmap, Rect)> {
         let reg = Rect::from_center_size(at, vec2(SCISSOR_MAP, SCISSOR_MAP) * cell);
         let reg = Rect::from_min_max(reg.min.floor(), reg.max.ceil());
-        let Some(d) = self.trace_doc(mid) else { return Default::default() };
+        let d = self.trace_doc(mid)?;
         let pm = render_region(&mut self.cgpu, &d, reg, 1.0 / cell, Some(Color32::BLACK)).ok()?;
-        let (pw, ph) = (pm.width() as usize, pm.height() as usize);
-        Some(std::sync::Arc::new(crate::segment::EdgeMap::new(pm.data(), pw, ph, reg.min, cell)))
+        Some((pm, reg))
+    }
+
+    /// With the scissors in hand: the edge map round the pointer at `w` is
+    /// made on a thread before a click or a trace needs it (it takes longer
+    /// than a frame). Without one in time they make it themselves.
+    fn scissor_ahead(&mut self, ctx: &egui::Context, mid: LayerId, w: Pos2) {
+        use std::sync::mpsc::TryRecvError;
+        match self.scissor_rx.as_ref().map(|a| a.rx.try_recv()) {
+            Some(Ok(m)) => self.scissor_pre = self.scissor_rx.take().map(|a| (a.mid, a.rev, Arc::new(m))),
+            Some(Err(TryRecvError::Disconnected)) => self.scissor_rx = None,
+            Some(Err(TryRecvError::Empty)) => return,
+            None => {}
+        }
+        // the first trace on a photo works in that photo's pixels (`adopt_photo`)
+        let photo = || match &self.doc.get(self.photo_at(mid, w)?)?.kind {
+            LayerKind::Image(im) => Some(im.scale.max(1e-6)),
+            _ => None,
+        };
+        let fresh = self.doc.get(mid).is_some_and(|l| l.mask_res == 1.0 && matches!(&l.kind, LayerKind::Raster(r) if r.tiles.is_empty()));
+        let cell = if fresh { photo() } else { self.mask_space(mid).map(|m| m.s) }.unwrap_or(1.0);
+        let rev = self.doc_rev;
+        // the next one starts well before the pointer leaves the one in use
+        let near = |m: &crate::segment::EdgeMap| (m.cell - cell).abs() <= cell * 1e-6 && m.holds(w, SCISSOR_MARGIN * 1.5);
+        let wire = self.scissor.as_ref().filter(|sc| sc.mid == mid).and_then(|sc| sc.wire.as_ref()).is_some_and(|wr| near(&wr.map));
+        if wire || self.scissor_pre.as_ref().is_some_and(|(i, r, m)| *i == mid && *r == rev && near(m)) {
+            return;
+        }
+        let Some((pm, reg)) = self.scissor_picture(mid, w, cell) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::segment::EdgeMap::new(pm.data(), pm.width() as usize, pm.height() as usize, reg.min, cell));
+            ctx.request_repaint();
+        });
+        self.scissor_rx = Some(ScissorAhead { mid, rev, cell, reg, rx });
     }
 
     /// Where an anchor clicked at `w` goes (the strongest edge within a few
@@ -3745,7 +3793,7 @@ impl App {
             let Some(pm) = poly_pixmap(&sc.pts) else { return };
             let b = Rect::from_points(&sc.pts);
             let b = Rect::from_min_max(b.min.floor() - vec2(1.0, 1.0), b.max.ceil() + vec2(1.0, 1.0));
-            self.scissor_refine(sc.mid, b, &pm.0, sc.on);
+            self.scissor_refine(sc.mid, b, pm.0, sc.on);
             return;
         }
         // filled in the mask's own pixels (a photo mask's are its photo's)
@@ -3761,76 +3809,15 @@ impl App {
         self.mark();
     }
 
-    fn scissor_refine(&mut self, mid: LayerId, b: Rect, poly: &tiny_skia::Pixmap, on: bool) {
-        use crate::segment::{BG, FG, PR_BG, PR_FG};
+    fn scissor_refine(&mut self, mid: LayerId, b: Rect, poly: tiny_skia::Pixmap, on: bool) {
         if self.doc.get(mid).and_then(|l| l.mask_of).is_none() {
             return;
         }
-        const PAD: i32 = 16;
-        const BAND: usize = 6;
-        let reg = Rect::from_min_max(b.min - vec2(PAD as f32, PAD as f32), b.max + vec2(PAD as f32, PAD as f32));
-        let Some(d) = self.trace_doc(mid) else { return Default::default() };
+        let reg = b.expand(crate::pick::OUTLINE_PAD as f32);
+        let Some(d) = self.trace_doc(mid) else { return };
         let Ok(pm) = render_region(&mut self.cgpu, &d, reg, 1.0, Some(Color32::BLACK)) else { return };
-        let (pw, ph) = (pm.width() as usize, pm.height() as usize);
-        let px = pm.data();
-        let (qw, qh) = (poly.width() as i32, poly.height() as i32);
-        let pd = poly.data();
-        let mut inside = vec![false; pw * ph];
-        for y in 0..ph {
-            for x in 0..pw {
-                let (qx, qy) = (x as i32 - PAD, y as i32 - PAD);
-                if qx >= 0 && qy >= 0 && qx < qw && qy < qh {
-                    inside[y * pw + x] = pd[((qy * qw + qx) * 4 + 3) as usize] > 127;
-                }
-            }
-        }
-        // erode / dilate by BAND for the certain core and the outer limit
-        let morph = |src: &Vec<bool>, grow: bool| {
-            let mut cur = src.clone();
-            for _ in 0..BAND {
-                let prev = cur.clone();
-                for y in 0..ph {
-                    for x in 0..pw {
-                        let mut v = prev[y * pw + x];
-                        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
-                            let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                            let n = nx >= 0 && ny >= 0 && (nx as usize) < pw && (ny as usize) < ph && prev[ny as usize * pw + nx as usize];
-                            v = if grow { v || n } else { v && n };
-                        }
-                        cur[y * pw + x] = v;
-                    }
-                }
-            }
-            cur
-        };
-        let core = morph(&inside, false);
-        let outer = morph(&inside, true);
-        let step = (((pw * ph) as f64 / 90_000.0).sqrt().ceil() as usize).max(1);
-        let (gw, gh) = (pw.div_ceil(step), ph.div_ceil(step));
-        let mut img = vec![[0f64; 3]; gw * gh];
-        let mut labels = vec![BG; gw * gh];
-        for gy in 0..gh {
-            for gx in 0..gw {
-                let (cx, cy) = ((gx * step + step / 2).min(pw - 1), (gy * step + step / 2).min(ph - 1));
-                let i = (cy * pw + cx) * 4;
-                img[gy * gw + gx] = [px[i] as f64, px[i + 1] as f64, px[i + 2] as f64];
-                let j = cy * pw + cx;
-                labels[gy * gw + gx] = if core[j] { FG } else if inside[j] { PR_FG } else if outer[j] { PR_BG } else { BG };
-            }
-        }
-        crate::segment::grabcut(&img, gw, gh, &mut labels, 4);
-        let mut gi = vec![0f32; pw * ph];
-        let mut gp = vec![0f32; pw * ph];
-        for y in 0..ph {
-            for x in 0..pw {
-                let i = (y * pw + x) * 4;
-                gi[y * pw + x] = (0.299 * px[i] as f32 + 0.587 * px[i + 1] as f32 + 0.114 * px[i + 2] as f32) / 255.0;
-                gp[y * pw + x] = upsample_fg(&labels, gw, gh, step, x, y);
-            }
-        }
-        let n = self.mask_soft_write(mid, (reg.min.x as i32, reg.min.y as i32), pw, ph, &gi, &gp, on);
-        self.status = crate::i18n::trf("가위+그랩컷 · {} px {}", &[format!("{n}"), format!("{}", if on { crate::i18n::tr("가림") } else { crate::i18n::tr("되살림") })]);
-        self.mark();
+        let e = self.pick_edge();
+        self.run_patch(mid, crate::i18n::k!("가위+그랩컷 · {} px {}"), crate::i18n::k!("그랩컷 계산 중…"), move || crate::pick::cut_outline(&pm, reg, &poly, e, on));
     }
 
     /// GrabCut over a dragged box: what is inside the box and stands apart from its
@@ -3841,7 +3828,6 @@ impl App {
             return;
         }
         self.adopt_photo(mid, rect.center());
-        use crate::segment::{BG, FG, PR_FG};
         if self.doc.get(mid).and_then(|l| l.mask_of).is_none() {
             return;
         }
@@ -3855,53 +3841,17 @@ impl App {
             self.status = crate::i18n::tr("영역이 너무 큼").into();
             return;
         }
-        let Some(d) = self.trace_doc(mid) else { return Default::default() };
+        let Some(d) = self.trace_doc(mid) else { return };
         let Ok(pm) = render_region(&mut self.cgpu, &d, reg, 1.0, Some(Color32::BLACK)) else { return };
-        let (pw, ph) = (pm.width() as usize, pm.height() as usize);
-        let px = pm.data();
-        // the cut runs on a copy of at most ~90k pixels
-        let step = (((pw * ph) as f64 / 90_000.0).sqrt().ceil() as usize).max(1);
-        let (gw, gh) = (pw.div_ceil(step), ph.div_ceil(step));
         let hint = match self.doc.get(mid).map(|l| &l.kind) {
-            Some(LayerKind::Raster(m)) => Some(m.clone()),
+            Some(LayerKind::Raster(m)) if on => Some((m.clone(), self.mask_space(mid))),
             _ => None,
         };
-        let hint_space = self.mask_space(mid);
-        let mut img = vec![[0f64; 3]; gw * gh];
-        let mut labels = vec![BG; gw * gh];
-        for gy in 0..gh {
-            for gx in 0..gw {
-                let (mut acc, mut cnt) = ([0f64; 3], 0.0);
-                for y in gy * step..((gy + 1) * step).min(ph) {
-                    for x in gx * step..((gx + 1) * step).min(pw) {
-                        let i = (y * pw + x) * 4;
-                        acc[0] += px[i] as f64;
-                        acc[1] += px[i + 1] as f64;
-                        acc[2] += px[i + 2] as f64;
-                        cnt += 1.0;
-                    }
-                }
-                img[gy * gw + gx] = [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt];
-                let wp = pos2(reg.min.x + ((gx * step) as f32 + step as f32 * 0.5), reg.min.y + ((gy * step) as f32 + step as f32 * 0.5));
-                if rect.contains(wp) {
-                    let painted = on && hint.as_ref().is_some_and(|m| m.alpha_at_world(hint_space.map_or(wp, |s| s.inv(wp))) > 127);
-                    labels[gy * gw + gx] = if painted { FG } else { PR_FG };
-                }
-            }
-        }
-        crate::segment::grabcut(&img, gw, gh, &mut labels, 4);
-        let mut gi = vec![0f32; pw * ph];
-        let mut gp = vec![0f32; pw * ph];
-        for y in 0..ph {
-            for x in 0..pw {
-                let i = (y * pw + x) * 4;
-                gi[y * pw + x] = (0.299 * px[i] as f32 + 0.587 * px[i + 1] as f32 + 0.114 * px[i + 2] as f32) / 255.0;
-                gp[y * pw + x] = upsample_fg(&labels, gw, gh, step, x, y);
-            }
-        }
-        let n = self.mask_soft_write(mid, (reg.min.x as i32, reg.min.y as i32), pw, ph, &gi, &gp, on);
-        self.status = crate::i18n::trf("그랩컷 · {} px {}", &[format!("{n}"), format!("{}", if on { crate::i18n::tr("가림") } else { crate::i18n::tr("되살림") })]);
-        self.mark();
+        let e = self.pick_edge();
+        self.run_patch(mid, crate::i18n::k!("그랩컷 · {} px {}"), crate::i18n::k!("그랩컷 계산 중…"), move || {
+            let painted = |p: Pos2| hint.as_ref().is_some_and(|(m, map)| m.alpha_at_world(map.map_or(p, |s| s.inv(p))) > 127);
+            crate::pick::cut_box(&pm, reg, rect, painted, e, on)
+        });
     }
 
     /// The mask button of a layer row: selects its mask, or makes one (anchored to
@@ -5401,9 +5351,15 @@ impl App {
         };
         if let Ok(img) = cb.get_image() {
             if let Some(rgba) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) {
-                let src = crate::io::image_from_rgba(rgba);
-                self.add_image(src, crate::i18n::tr("붙여넣은 사진").into(), at);
-                self.status = crate::i18n::tr("클립보드 사진 붙여넣음").into();
+                // (kept as a PNG, which takes a moment for a big one)
+                self.status = crate::i18n::tr("불러오는 중…").into();
+                self.work.run(Lane::Import, move || {
+                    let src = crate::io::image_from_rgba(rgba);
+                    Box::new(move |app| {
+                        app.add_image(src, crate::i18n::tr("붙여넣은 사진").into(), at);
+                        app.status = crate::i18n::tr("클립보드 사진 붙여넣음").into();
+                    })
+                });
                 return;
             }
         }
@@ -5472,6 +5428,7 @@ impl App {
                 }
             }
             Pending::Quit => {
+                self.finish_work(Some(Lane::Out));
                 self.save_prefs();
                 self.pending = None;
                 // (after an update that would not start, the next change is copied again)
@@ -7205,38 +7162,43 @@ impl App {
         if edge_view {
             let zoom2 = zoom / 3.0;
             let key2 = [target.x, target.y, zoom2, 1.0];
-            if self.edge_tex.as_ref().is_none_or(|(_, k)| *k != key2) {
+            if self.edge_rx.is_none() && self.edge_tex.as_ref().is_none_or(|(_, k)| *k != key2) {
                 let region = Rect::from_center_size(target, vec2(2.0 * r / zoom2, 2.0 * r / zoom2));
                 let m = zoom2 * ppp;
                 if let Ok(pm) = render_region(&mut self.cgpu, &self.doc, region, m, None) {
-                    let (w, h) = (pm.width() as usize, pm.height() as usize);
-                    let mut px = pm.data().to_vec();
-                    let e = crate::edges::canny(&crate::edges::luminance(&px), w, h, (m * 0.8).clamp(1.0, 4.0), 0.85);
-                    crate::edges::levels(&mut px);
-                    {
-                        for (k, p) in px.chunks_exact_mut(4).enumerate() {
-                            if e[k] {
-                                p.copy_from_slice(&[255, 226, 120, 255]);
-                            } else {
-                                for c in &mut p[..3] {
-                                    *c = (*c as f32 * 0.45) as u8;
-                                }
-                            }
-                        }
-                    }
-                    let ci = egui::ColorImage::from_rgba_premultiplied([w, h], &px);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send((edge_view_image(&pm, m), key2));
+                        ctx.request_repaint();
+                    });
+                    self.edge_rx = Some(rx);
+                }
+            }
+            // the last view made shows until the next is ready (a frame or two
+            // behind a fast drag); the first one here is waited for
+            let have = self.edge_tex.as_ref().is_some_and(|(_, k)| k[2] == zoom2 && pos2(k[0], k[1]).distance(target) * zoom2 < r);
+            let got = self.edge_rx.as_ref().map(|rx| if have { rx.try_recv() } else { rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) });
+            match got {
+                Some(Ok((ci, k2))) => {
+                    self.edge_rx = None;
                     let opts = egui::TextureOptions::NEAREST;
                     match &mut self.edge_tex {
                         Some((t, k)) => {
                             t.set(ci, opts);
-                            *k = key2;
+                            *k = k2;
                         }
-                        None => self.edge_tex = Some((ctx.load_texture("edge_loupe", ci, opts), key2)),
+                        None => self.edge_tex = Some((ctx.load_texture("edge_loupe", ci, opts), k2)),
+                    }
+                    if k2 != key2 {
+                        ctx.request_repaint();
                     }
                 }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.edge_rx = None,
+                _ => {}
             }
-            if let Some((t, _)) = &self.edge_tex {
-                loupe_disc(painter, t.id(), c, r, zoom2, target, line);
+            if let Some((t, k)) = &self.edge_tex {
+                loupe_disc(painter, t.id(), c, r, zoom2, pos2(k[0], k[1]), line);
             }
             return;
         }
@@ -7294,26 +7256,31 @@ impl App {
                 return;
             }
         };
-        let t = std::time::Instant::now();
-        let (w, h) = (pm.width() as usize, pm.height() as usize);
-        let segs: Vec<crate::lines::Seg> = crate::lines::detect(&crate::edges::luminance(pm.data()), w, h)
-            .into_iter()
-            .map(|s| crate::lines::Seg { a: fr.min + s.a.to_vec2() / m, b: fr.min + s.b.to_vec2() / m })
-            .filter(|s| s.len() >= 0.015 * long)
-            .collect();
-        let norm = crate::lines::Norm { c: fr.center(), l: long };
-        let groups = crate::lines::group(&segs, &norm, CAND_COLORS.len());
-        let mut of = vec![None; segs.len()];
-        for (g, gr) in groups.iter().enumerate() {
-            for &k in &gr.members {
-                of[k] = Some(g);
+        self.status = crate::i18n::tr("선 찾는 중…").into();
+        self.work.run(Lane::Pick, move || {
+            let t = std::time::Instant::now();
+            let (w, h) = (pm.width() as usize, pm.height() as usize);
+            let segs: Vec<crate::lines::Seg> = crate::lines::detect(&crate::edges::luminance(pm.data()), w, h)
+                .into_iter()
+                .map(|s| crate::lines::Seg { a: fr.min + s.a.to_vec2() / m, b: fr.min + s.b.to_vec2() / m })
+                .filter(|s| s.len() >= 0.015 * long)
+                .collect();
+            let norm = crate::lines::Norm { c: fr.center(), l: long };
+            let groups = crate::lines::group(&segs, &norm, CAND_COLORS.len());
+            let mut of = vec![None; segs.len()];
+            for (g, gr) in groups.iter().enumerate() {
+                for &k in &gr.members {
+                    of[k] = Some(g);
+                }
             }
-        }
-        if std::env::var_os("DV_LAYOUT_LOG").is_some() {
-            eprintln!("lines: {} segments, {} groups, {:?} ({w}x{h})", segs.len(), groups.len(), t.elapsed());
-        }
-        self.status = crate::i18n::trf("직선 후보 {}개", &[format!("{}", segs.len())]);
-        self.line_cands = Some(LineCands { sid, frame: fr, segs, groups, of, norm });
+            if std::env::var_os("DV_LAYOUT_LOG").is_some() {
+                eprintln!("lines: {} segments, {} groups, {:?} ({w}x{h})", segs.len(), groups.len(), t.elapsed());
+            }
+            Box::new(move |app| {
+                app.status = crate::i18n::trf("직선 후보 {}개", &[format!("{}", segs.len())]);
+                app.line_cands = Some(LineCands { sid, frame: fr, segs, groups, of, norm });
+            })
+        });
     }
 
     /// 자동 선택: adds up to four candidate lines per axis to the active space,
@@ -8995,26 +8962,30 @@ impl App {
     /// (`rot`: a camera's turn; `ss`: supersampling; `film`: what vignette
     /// and colour fringes centre on).
     fn copy_shot(&mut self, r: Rect, rot: f32, scale: f32, bg: Option<Color32>, ss: u8, film: crate::doc::Film) {
-        let mut doc = self.export_doc();
+        let mut doc = self.doc.clone();
         doc.film = Some(film);
-        let shot = if rot == 0.0 && ss <= 1 { render_region_for(&mut self.cgpu, &doc, r, scale, bg, true) } else { crate::gpu::render_ss(&doc, r.center(), r.size(), rot, scale, bg, ss, false) };
-        match shot {
-            Ok(pm) => {
-                let img = crate::export::to_rgba(&pm);
-                let res = arboard::Clipboard::new().and_then(|mut cb| {
-                    cb.set_image(arboard::ImageData {
-                        width: img.width() as usize,
-                        height: img.height() as usize,
-                        bytes: std::borrow::Cow::Owned(img.into_raw()),
-                    })
-                });
-                self.status = match res {
-                    Ok(()) => crate::i18n::trf("클립보드에 복사됨 ({}×{})", &[format!("{}", pm.width()), format!("{}", pm.height())]),
-                    Err(e) => crate::i18n::trf("복사 실패: {}", &[format!("{e}")]),
-                };
-            }
-            Err(e) => self.status = e,
-        }
+        self.status = crate::i18n::tr("클립보드로 복사 중…").into();
+        self.work.run(Lane::Out, move || {
+            crate::video::full_frames(&mut doc);
+            let said = match crate::gpu::render_ss(&doc, r.center(), r.size(), rot, scale, bg, ss, false) {
+                Ok(pm) => {
+                    let img = crate::export::to_rgba(&pm);
+                    let res = arboard::Clipboard::new().and_then(|mut cb| {
+                        cb.set_image(arboard::ImageData {
+                            width: img.width() as usize,
+                            height: img.height() as usize,
+                            bytes: std::borrow::Cow::Owned(img.into_raw()),
+                        })
+                    });
+                    match res {
+                        Ok(()) => crate::i18n::trf("클립보드에 복사됨 ({}×{})", &[format!("{}", pm.width()), format!("{}", pm.height())]),
+                        Err(e) => crate::i18n::trf("복사 실패: {}", &[format!("{e}")]),
+                    }
+                }
+                Err(e) => e,
+            };
+            Box::new(move |app| app.status = said)
+        });
     }
 
     fn export_ui(&mut self, ctx: &egui::Context) {
@@ -9126,22 +9097,21 @@ impl App {
                         _ => 0.0,
                     };
                     // on a worker thread: big supersampled renders take a while
-                    let mut doc = self.export_doc();
+                    let mut doc = self.doc.clone();
                     doc.film = Some(match d.region {
                         ExportRegion::Camera(id) => crate::doc::Film::Camera(id),
                         _ => crate::doc::Film::Fixed(r),
                     });
                     let (scale, ss, q) = (d.scale, d.ss, d.jpeg_quality);
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
+                    self.status = crate::i18n::tr("이미지 내보내는 중…").into();
+                    self.work.run(Lane::Out, move || {
+                        crate::video::full_frames(&mut doc);
                         let res = crate::gpu::render_ss(&doc, r.center(), r.size(), rot, scale, bg, ss, false)
                             .and_then(|pm| crate::export::save(&pm, &path, q).map(|_| (pm.width(), pm.height())))
                             .map(|(w, h)| crate::i18n::trf("내보냄: {} ({}×{})", &[format!("{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("")), format!("{w}"), format!("{h}")]))
                             .unwrap_or_else(|e| crate::i18n::trf("내보내기 실패: {}", &[format!("{e}")]));
-                        let _ = tx.send(res);
+                        Box::new(move |app| app.status = res)
                     });
-                    self.img_job = Some(rx);
-                    self.status = crate::i18n::tr("이미지 내보내는 중…").into();
                 }
             } else {
                 let (rot, film) = match d.region {
@@ -11663,6 +11633,10 @@ impl App {
                 *st = (self.now, 0, 0, 0.0, 0.0);
             }
         }
+        // the scissors' edge map, ahead of the pointer
+        if let (Some(mid), Some(p)) = (self.scissor_target(), ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p))) {
+            self.scissor_ahead(&ctx, mid, xf.s2w(p));
+        }
         // scissors outline in progress
         if let Some(sc) = &mut self.scissor {
             let hover = ctx.input(|i| i.pointer.hover_pos()).map(|p| xf.s2w(p));
@@ -13568,37 +13542,6 @@ fn soft_mask_poly(m: &mut crate::raster::RasterLayer, pts: &[Pos2], sig: &[f32],
     count
 }
 
-/// Values on a grid of canvas pixels (`origin`, `bw`×`bh`) written into a
-/// photo mask through its map: each of its pixels takes the grid's value
-/// where it lies (bilinear).
-fn write_grid_mapped(m: &mut crate::raster::RasterLayer, map: crate::export::MaskMap, origin: (i32, i32), bw: usize, bh: usize, vals: &[f32], on: bool) -> usize {
-    let (ox, oy) = (origin.0 as f32, origin.1 as f32);
-    let corners = [pos2(ox, oy), pos2(ox + bw as f32, oy), pos2(ox + bw as f32, oy + bh as f32), pos2(ox, oy + bh as f32)].map(|p| map.inv(p));
-    let b = Rect::from_points(&corners);
-    let at = |x: i32, y: i32| vals[(y.clamp(0, bh as i32 - 1) as usize) * bw + x.clamp(0, bw as i32 - 1) as usize];
-    let mut n = 0;
-    for my in b.min.y.floor() as i32..b.max.y.ceil() as i32 {
-        for mx in b.min.x.floor() as i32..b.max.x.ceil() as i32 {
-            let w = map.fwd(pos2(mx as f32 + 0.5, my as f32 + 0.5));
-            let (gx, gy) = (w.x - ox - 0.5, w.y - oy - 0.5);
-            if gx < -0.5 || gy < -0.5 || gx > bw as f32 - 0.5 || gy > bh as f32 - 0.5 {
-                continue;
-            }
-            let (x0, y0) = (gx.floor() as i32, gy.floor() as i32);
-            let (fx, fy) = (gx - x0 as f32, gy - y0 as f32);
-            let v = (at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx) * (1.0 - fy) + (at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
-            if v < 0.02 {
-                continue;
-            }
-            let old = m.alpha_at_world(pos2(mx as f32 + 0.5, my as f32 + 0.5)) as f32 / 255.0;
-            let nv = if on { old.max(v) } else { old * (1.0 - v) };
-            m.set_alpha_world(mx, my, (nv * 255.0).round() as u8);
-            n += 1;
-        }
-    }
-    n
-}
-
 pub(crate) fn sync_masks(doc: &mut Document, dragging: bool) {
     let poses: Vec<(LayerId, Pos2, f32, f32)> = doc
         .layers
@@ -13639,70 +13582,6 @@ pub(crate) fn sync_masks(doc: &mut Document, dragging: bool) {
             _ => {}
         }
     }
-}
-
-/// A low-res GrabCut result read back at full resolution: bilinear between cell
-/// centres (so the edge is a smooth line, not cell steps).
-fn upsample_fg(labels: &[u8], gw: usize, gh: usize, step: usize, x: usize, y: usize) -> f32 {
-    use crate::segment::{FG, PR_FG};
-    let fg = |gx: usize, gy: usize| {
-        let l = labels[gy.min(gh - 1) * gw + gx.min(gw - 1)];
-        if l == FG || l == PR_FG { 1.0 } else { 0.0 }
-    };
-    if step == 1 {
-        return fg(x, y);
-    }
-    let fx = ((x as f32 + 0.5) / step as f32 - 0.5).max(0.0);
-    let fy = ((y as f32 + 0.5) / step as f32 - 0.5).max(0.0);
-    let (x0, y0) = (fx as usize, fy as usize);
-    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-    let top = fg(x0, y0) * (1.0 - tx) + fg(x0 + 1, y0) * tx;
-    let bot = fg(x0, y0 + 1) * (1.0 - tx) + fg(x0 + 1, y0 + 1) * tx;
-    // back to a crisp 0/1 along the smooth iso-line; the guided filter softens it
-    if top * (1.0 - ty) + bot * ty >= 0.5 { 1.0 } else { 0.0 }
-}
-
-/// Box mean with radius `r` (clamped at the borders), via an integral image.
-fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let mut ii = vec![0f64; (w + 1) * (h + 1)];
-    for y in 0..h {
-        let mut row = 0f64;
-        for x in 0..w {
-            row += v[y * w + x] as f64;
-            ii[(y + 1) * (w + 1) + x + 1] = ii[y * (w + 1) + x + 1] + row;
-        }
-    }
-    let mut out = vec![0f32; w * h];
-    for y in 0..h {
-        let (ya, yb) = (y.saturating_sub(r), (y + r + 1).min(h));
-        for x in 0..w {
-            let (xa, xb) = (x.saturating_sub(r), (x + r + 1).min(w));
-            let s = ii[yb * (w + 1) + xb] - ii[ya * (w + 1) + xb] - ii[yb * (w + 1) + xa] + ii[ya * (w + 1) + xa];
-            out[y * w + x] = (s / ((yb - ya) * (xb - xa)) as f64) as f32;
-        }
-    }
-    out
-}
-
-/// Guided filter (He et al. 2010): `p` filtered with edges taken from guide `i`.
-fn guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
-    let mi = box_mean(i, w, h, r);
-    let mp = box_mean(p, w, h, r);
-    let ii: Vec<f32> = i.iter().map(|v| v * v).collect();
-    let ip: Vec<f32> = i.iter().zip(p).map(|(a, b)| a * b).collect();
-    let mii = box_mean(&ii, w, h, r);
-    let mip = box_mean(&ip, w, h, r);
-    let mut a = vec![0f32; w * h];
-    let mut b = vec![0f32; w * h];
-    for k in 0..w * h {
-        let var = mii[k] - mi[k] * mi[k];
-        let cov = mip[k] - mi[k] * mp[k];
-        a[k] = cov / (var + eps);
-        b[k] = mp[k] - a[k] * mi[k];
-    }
-    let ma = box_mean(&a, w, h, r);
-    let mb = box_mean(&b, w, h, r);
-    (0..w * h).map(|k| ma[k] * i[k] + mb[k]).collect()
 }
 
 /// `v` turned by `a` radians about the unit axis `k` (Rodrigues).
@@ -13763,6 +13642,25 @@ fn fixed_width<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R 
     let h = child.min_rect().height();
     ui.advance_cursor_after_rect(Rect::from_min_size(rect.min, vec2(w, h)));
     out
+}
+
+/// The loupe's edge view of a picture at `m` pixels a canvas unit: levels
+/// stretched, dimmed, the Canny edges on it.
+fn edge_view_image(pm: &tiny_skia::Pixmap, m: f32) -> egui::ColorImage {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let mut px = pm.data().to_vec();
+    let e = crate::edges::canny(&crate::edges::luminance(&px), w, h, (m * 0.8).clamp(1.0, 4.0), 0.85);
+    crate::edges::levels(&mut px);
+    for (k, p) in px.chunks_exact_mut(4).enumerate() {
+        if e[k] {
+            p.copy_from_slice(&[255, 226, 120, 255]);
+        } else {
+            for c in &mut p[..3] {
+                *c = (*c as f32 * 0.45) as u8;
+            }
+        }
+    }
+    egui::ColorImage::from_rgba_premultiplied([w, h], &px)
 }
 
 /// A round loupe at `c` (radius `r`) showing texture `tex` (the window around
@@ -14019,6 +13917,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let ui_t0 = std::time::Instant::now();
         self.now = ctx.input(|i| i.time);
         crate::glass::begin_pass(ctx.cumulative_pass_nr());
         if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving() || i.pointer.any_down()) {
@@ -14090,6 +13989,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_prefs();
         }
+        // a picture still being written or copied is finished first
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.finish_work(Some(Lane::Out));
+        }
         // a video being exported would be cut off: it is cancelled first
         if ctx.input(|i| i.viewport().close_requested()) && self.vjob.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -14115,6 +14018,18 @@ impl eframe::App for App {
             theme::set_light(light);
             theme::apply_visuals(&ctx);
         }
+        // what workers made comes in between two steps of the user's own:
+        // never in the middle of a drag or behind a question
+        let hold = self.drag.is_some()
+            || self.tl_drag.is_some()
+            || self.modal3d.is_some()
+            || self.grs2d.is_some()
+            || self.pending.is_some()
+            || !self.rec_found.is_empty()
+            || ctx.input(|i| i.pointer.any_down());
+        while let Some(done) = self.work.next(hold) {
+            done(self);
+        }
         // a save question or the recovery dialog is up: the document behind
         // it takes no keys (Backspace, Ctrl+Z, Ctrl+N would change it or the
         // pending choice)
@@ -14138,16 +14053,6 @@ impl eframe::App for App {
         self.tick_audio();
         self.tick_timeline(&ctx);
         self.tick_videos(&ctx);
-        if let Some(rx) = &self.img_job {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    self.status = msg;
-                    self.img_job = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.img_job = None,
-                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
-            }
-        }
 
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
         if !self.ui_hidden {
@@ -14254,6 +14159,7 @@ impl eframe::App for App {
         if let Some(rs) = frame.wgpu_render_state() {
             crate::glass_gpu::backdrop(&ctx, rs);
         }
+        self.late_work(&ctx, ui_t0);
     }
 }
 
@@ -15223,12 +15129,12 @@ mod tests {
                     if win.x1 - win.x0 < 0.999 {
                         continue;
                     }
-                    let lch = crate::okhsv::lch_of(crate::okhsv::to_rgb(r.0, r.1, r.2), r.0);
+                    let at = MapRef::new(r);
                     let cut = (0..h).any(|j| {
                         let y = win.y0 + (j as f32 + 0.5) / h as f32 * (win.y1 - win.y0);
                         [(0, w - 1), (w - 1, 0)].iter().any(|&(i, o)| {
                             let x = win.x0 + (o as f32 + 0.5) / w as f32 * (win.x1 - win.x0);
-                            keep[j * w + i] && !keep[j * w + o] && m.eval(r, lch, x, y).1
+                            keep[j * w + i] && !keep[j * w + o] && m.eval(&at, x, y).1
                         })
                     });
                     if cut {
@@ -15238,6 +15144,113 @@ mod tests {
             }
         }
         assert!(split.is_empty(), "{} split: {:?}", split.len(), &split[..split.len().min(6)]);
+    }
+}
+
+#[cfg(test)]
+mod stall_times {
+    use super::*;
+
+    /// How long the pieces of work the interface waits for take (APP-19):
+    /// `cargo test --release stall_times -- --ignored --nocapture`, alone.
+    #[test]
+    #[ignore]
+    fn stall_times() {
+        fn time<R>(name: &str, mut f: impl FnMut() -> R) {
+            std::hint::black_box(f());
+            let mut v: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            v.sort_by(f64::total_cmp);
+            eprintln!("{name:<34} {:9.3} ms", v[2]);
+        }
+        // a photo-like picture: smooth shading, hard shapes, a little noise
+        let photo = |w: usize, h: usize| -> Vec<u8> {
+            (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let box_on = (x / 190 + y / 130) % 3 == 0;
+                    let n = ((x * 7919 + y * 104729) % 13) as u8;
+                    let b = if box_on { 170 } else { 60 };
+                    [b + n + (x * 40 / w) as u8, b + n, 40 + n + (y * 60 / h) as u8, 255]
+                })
+                .collect()
+        };
+        let c = (0.62, 0.6, 0.7);
+        for (n, m) in [("value", GamutMap::Value), ("chroma", GamutMap::Chroma), ("near", GamutMap::Near)] {
+            time(&format!("palette map {n}"), || m.render(c));
+        }
+        let mut sp = crate::persp::Space::new(1, "s".into(), Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+        let line = |a: (f32, f32), b: (f32, f32), axis| crate::persp::VLine { a: pos2(a.0, a.1), b: pos2(b.0, b.1), axis };
+        sp.frame = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        sp.lines = vec![line((100.0, 200.0), (700.0, 350.0), 0), line((100.0, 800.0), (700.0, 650.0), 0), line((1500.0, 200.0), (900.0, 350.0), 1), line((1500.0, 800.0), (900.0, 650.0), 1)];
+        let spaces = vec![sp.clone(), sp];
+        eprintln!("({} cameras solved)", crate::persp::cameras(&spaces).len());
+        time("cameras, 2 spaces", || crate::persp::cameras(&spaces));
+        let small = photo(400, 400);
+        time("edge loupe 400x400", || {
+            let mut px = small.clone();
+            let e = crate::edges::canny(&crate::edges::luminance(&px), 400, 400, 2.0, 0.85);
+            crate::edges::levels(&mut px);
+            e
+        });
+        let (w, h) = (1536, 1536);
+        let px = photo(w, h);
+        time("scissors edge map 1536", || crate::segment::EdgeMap::new(&px, w, h, Pos2::ZERO, 1.0));
+        let map = Arc::new(crate::segment::EdgeMap::new(&px, w, h, Pos2::ZERO, 1.0));
+        time("scissors live wire start", || crate::segment::LiveWire::new(map.clone(), pos2(700.0, 700.0)));
+        let (w, h) = (1600, 1067);
+        let px = photo(w, h);
+        time("find lines 1600x1067", || crate::lines::detect(&crate::edges::luminance(&px), w, h));
+        let (w, h) = (300, 300);
+        let px = photo(w, h);
+        let img: Vec<[f64; 3]> = px.chunks_exact(4).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+        time("grabcut 300x300", || {
+            let mut l: Vec<u8> = (0..w * h).map(|i| if (40..260).contains(&(i % w)) && (40..260).contains(&(i / w)) { crate::segment::PR_FG } else { crate::segment::BG }).collect();
+            crate::segment::grabcut(&img, w, h, &mut l, 4);
+            l
+        });
+        for side in [1024usize, 3000] {
+            let gi: Vec<f32> = (0..side * side).map(|i| (i % 251) as f32 / 251.0).collect();
+            let gp: Vec<f32> = (0..side * side).map(|i| ((i / side) > side / 2) as u8 as f32).collect();
+            time(&format!("guided filter {side}x{side}"), || crate::pick::guided_filter(&gi, &gp, side, side, 8, 1e-3));
+            time(&format!("mask write {side}x{side}"), || {
+                let mut m = RasterLayer::default();
+                for y in 0..side as i32 {
+                    for x in 0..side as i32 {
+                        let old = m.alpha_at_world(pos2(x as f32 + 0.5, y as f32 + 0.5)) as f32 / 255.0;
+                        m.set_alpha_world(x, y, (old.max(0.7) * 255.0).round() as u8);
+                    }
+                }
+                m
+            });
+        }
+        let (w, h) = (6000u32, 4000u32);
+        let img = image::RgbaImage::from_raw(w, h, photo(w as usize, h as usize)).unwrap();
+        let mut jpg = Vec::new();
+        image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        time("open a 24 MP JPEG", || crate::io::decode_image(jpg.clone(), Some("jpg")).is_ok());
+        let uhd = image::RgbaImage::from_raw(3840, 2160, photo(3840, 2160)).unwrap();
+        time("paste a 4K picture (PNG)", || crate::io::image_from_rgba(uhd.clone()));
+        let mut d = Document::default();
+        for i in 0..200 {
+            d.insert(format!("layer {i}"), LayerKind::Vector(VectorLayer::default()), None);
+        }
+        time("clone a 200-layer document", || d.clone());
+        let v = std::env::temp_dir().join("dv_stall.mp4");
+        if let Some(t) = crate::video::tools() {
+            let ok = std::process::Command::new(&t.ffmpeg).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=30:d=8", "-pix_fmt", "yuv420p"]).arg(&v).status().is_ok_and(|s| s.success());
+            if ok {
+                time("video probe (4K)", || crate::video::probe(&v).is_ok());
+                time("video frame at 0 s (4K)", || crate::video::frame_at(&v, 0.0, (3840, 2160)).is_ok());
+                time("video frame at 7 s (4K)", || crate::video::frame_at(&v, 7.0, (3840, 2160)).is_ok());
+            }
+            let _ = std::fs::remove_file(&v);
+        }
     }
 }
 

@@ -248,6 +248,20 @@ fn decode_args_fmt(path: &Path, t: f64, size: (u32, u32), nv12: bool, hwaccel: &
     a
 }
 
+/// Every video layer of `d` shows its frame at full size (for a picture that
+/// leaves the app); one that cannot be read keeps its preview.
+pub fn full_frames(d: &mut crate::doc::Document) {
+    use crate::doc::{ImageSource, LayerKind, next_rev};
+    use std::sync::Arc;
+    for l in &mut d.layers {
+        let LayerKind::Image(im) = &mut l.kind else { continue };
+        let Some(v) = &im.video else { continue };
+        if let Ok(img) = frame_at(Path::new(&v.path), v.time, (v.info.width, v.info.height)) {
+            im.src = ImageSource { id: next_rev(), rgba: Arc::new(img), encoded: Arc::new(Vec::new()), ext: "png".into(), logical: None, nv12: None };
+        }
+    }
+}
+
 /// One frame at `t` seconds, `size` pixels.
 pub fn frame_at(path: &Path, t: f64, size: (u32, u32)) -> Result<image::RgbaImage, String> {
     // a file that is not there has no last frame to step back to (before

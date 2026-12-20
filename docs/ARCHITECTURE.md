@@ -43,6 +43,13 @@ the glass panels, playback and every export.
 - **CPU reference renderer** (`src/export.rs`, tiny-skia): used by the
   tests, and as a fallback past the GPU's texture size.
 
+## Slow work
+
+- File imports, selection tools, line finding and clipboard copies run on
+  worker threads (`src/work.rs`). Their results are applied between frames,
+  never during a drag.
+- `src/pick.rs` holds the selection algorithms, without document access.
+
 ## FX layers
 
 - An FX layer filters what is below it in the list. In a layer group it

@@ -23,6 +23,7 @@ mod gpu_paths;
 mod golden;
 mod okhsv;
 mod penhook;
+mod pick;
 mod persp;
 mod playcache;
 mod theme;
@@ -43,6 +44,7 @@ mod vector;
 mod video;
 mod vexport;
 mod view3d;
+mod work;
 
 fn main() -> eframe::Result {
     install_crash_log();

@@ -478,10 +478,10 @@ pub struct EdgeMap {
     chan: Vec<u8>,
 }
 
-/// `f(i)` for every i < n, on all cores (in order).
-fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// `f(i)` for every i < n, on all cores (in order), at least `least` a core.
+pub(crate) fn par_map<T: Send>(n: usize, least: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(16);
-    let chunk = n.div_ceil(threads).max(4096);
+    let chunk = n.div_ceil(threads).max(least.max(1));
     let mut parts: Vec<Vec<T>> = Vec::new();
     std::thread::scope(|sc| {
         let hs: Vec<_> = (0..n).step_by(chunk).map(|s| {
@@ -513,7 +513,7 @@ impl EdgeMap {
         let at = |x: isize, y: isize| (y.clamp(0, h as isize - 1) as usize) * w + x.clamp(0, w as isize - 1) as usize;
         let xy = |i: usize| ((i % w) as isize, (i / w) as isize);
         // light blur, 3×3: centre 24, the rest 1, over 32 (the weights GIMP's scissors use)
-        let b: Vec<[f32; 3]> = par_map(n, |i| {
+        let b: Vec<[f32; 3]> = par_map(n, 4096, |i| {
             let (x, y) = xy(i);
             let mut acc = [0f32; 3];
             for dy in -1..=1 {
@@ -528,7 +528,7 @@ impl EdgeMap {
             acc.map(|v| v / (32.0 * 255.0))
         });
         // Sobel per channel, the strongest kept: (gx, gy, magnitude, channel)
-        let sob: Vec<([f32; 2], f32, u8)> = par_map(n, |i| {
+        let sob: Vec<([f32; 2], f32, u8)> = par_map(n, 4096, |i| {
             let (x, y) = xy(i);
             let v = |dx: isize, dy: isize| b[at(x + dx, y + dy)];
             let (mut best, mut bg, mut bc) = (-1.0f32, [0f32; 2], 0u8);
@@ -548,12 +548,12 @@ impl EdgeMap {
         // Laplacian per channel; at each cell the channel with the strongest
         // gradient decides (colour edges of equal brightness cross too), and
         // a crossing goes to the side nearer zero
-        let lap: Vec<[f32; 3]> = par_map(n, |i| {
+        let lap: Vec<[f32; 3]> = par_map(n, 4096, |i| {
             let (x, y) = xy(i);
             let (l, r, u, d) = (b[at(x - 1, y)], b[at(x + 1, y)], b[at(x, y - 1)], b[at(x, y + 1)]);
             [0, 1, 2].map(|c| l[c] + r[c] + u[c] + d[c] - 4.0 * b[i][c])
         });
-        let fz: Vec<u8> = par_map(n, |i| {
+        let fz: Vec<u8> = par_map(n, 4096, |i| {
             if sob[i].1 < Z_MIN * gmax {
                 return 1;
             }
@@ -571,7 +571,7 @@ impl EdgeMap {
             .iter()
             .map(|&([gx, gy], m, _)| if m > 1e-4 { [gy / m, -gx / m] } else { [0.0; 2] })
             .collect();
-        let rgb = par_map(n, |i| [rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]]);
+        let rgb = par_map(n, 4096, |i| [rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]]);
         let chan = sob.iter().map(|s| s.2).collect();
         Self { origin, cell, w, h, fz, fg, dir, grad, rgb, chan }
     }
