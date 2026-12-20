@@ -3480,7 +3480,7 @@ mod tests {
         // 100 tiles wide (25600 px), 40 px tall, from x = -300
         r.fill_rect(egui::Rect::from_min_max(pos2(-300.0, 0.0), pos2(25300.0, 40.0)), true);
         let mut doc = Document::default();
-        doc.insert("b".into(), crate::doc::LayerKind::Raster(r), None);
+        let id = doc.insert("b".into(), crate::doc::LayerKind::Raster(r), None);
         let ok = with_gpu(|g| {
             // the whole stroke in 512 px: 50 canvas units a pixel
             let (w, h) = (520u32, 8u32);
@@ -3493,7 +3493,8 @@ mod tests {
             assert!(covered == 510, "covered {covered} of 510 along the stroke");
             assert_eq!(alpha(517, row), 0);
             // pages: 25600 px of tiles in pages of 1024
-            assert!(g.pages.values().next().unwrap().pages.len() >= 25);
+            // (this layer's: other tests' layers may be in there too)
+            assert!(g.pages[&id].pages.len() >= 25);
         });
         if ok.is_none() {
             eprintln!("no GPU: skipped");

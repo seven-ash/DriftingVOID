@@ -3,6 +3,48 @@
 Releases of Drifting VOID. Each release has its installer on the
 [releases page](https://github.com/seven-ash/DriftingVOID/releases).
 
+## 1.2.0.R — 2026-12-21
+
+### Added
+- **Layer groups.** `Ctrl+G` or the folder button groups the selected
+  layers, `Ctrl+Shift+G` ungroups them. An FX layer in a group filters only
+  the layers below it in that group. Groups can be folded, hidden, renamed,
+  duplicated and moved as a whole.
+- **Brush strokes stay strokes.** They are kept as their input and drawn at
+  the size shown, so they stay smooth when zoomed in, and painting far
+  zoomed out is as fast as at 100 %. Masks and recorded strokes are still
+  pixels.
+
+### Changed
+- **The window keeps running during slow work:** importing photos and
+  videos, the selection tools, finding lines, and copying to the clipboard.
+- A mask always sits just under its layer in the list and moves with it.
+- A locked layer cannot be deleted, renamed, keyed or moved into or out of
+  a 3D space. It can still be reordered.
+- With several layers selected, changes to FX values, volume, mute, and
+  video speed and looping reach all of them.
+- `Delete` with strokes or pixels selected erases only those and never
+  removes the layer.
+- Projects that use layer groups or brush strokes open only in this
+  release or later; earlier ones ask for an update (1.1.0.R) or cannot
+  read them.
+
+### Fixed
+- Dropping or pasting a link to a local file could delete that file.
+- Files from elsewhere are handled more carefully: damaged projects are
+  read within limits, video files can no longer make FFmpeg open web
+  addresses, FFmpeg is not started from the current folder, and updates are
+  accepted only from this repository.
+- Memory use grew while zooming with FX layers.
+- Strokes drawn very far from the centre could hang the app.
+- Photos larger than the graphics card allows, and very large or tiny
+  exports, could fail or switch the GPU off.
+- Stepping through a video's frames made empty undo steps.
+- Losing the window's focus during a drag left the drag stuck.
+- Rotating in 3D could jump by a full turn; layers on skewed walls could
+  shift.
+- The start-up update check could wait until the mouse moved.
+
 ## 1.1.0.R — 2026-11-12
 
 ### Licence
