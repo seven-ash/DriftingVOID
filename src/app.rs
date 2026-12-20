@@ -216,6 +216,8 @@ struct Scissor {
     sig: Vec<f32>,
     anchors: Vec<Pos2>,
     wire: Option<crate::segment::LiveWire>,
+    /// `trace_key` of the picture the wire's edge map was made from.
+    key: u64,
     /// While tracing with a left drag: the live path last time and how many
     /// updates each of its points has stayed (path cooling).
     last: Vec<Pos2>,
@@ -2798,6 +2800,80 @@ impl App {
         }
     }
 
+    /// DV_SCISSOR_PLAY=1 (with DV_IMPORT of a video): the scissors' edge map
+    /// made ahead with the pointer resting, the timeline played and stopped,
+    /// then a first click; prints whether the map it used is that of the
+    /// picture shown now.
+    fn scissor_play_check(&mut self, ctx: &egui::Context) {
+        use std::sync::Mutex;
+        static ST: Mutex<Option<(u8, f64, Pos2, LayerId)>> = Mutex::new(None);
+        ctx.request_repaint();
+        let mut st = ST.lock().unwrap_or_else(|e| e.into_inner());
+        let src = |a: &App, id: LayerId| match a.doc.get(id).map(|l| &l.kind) {
+            Some(LayerKind::Image(im)) => (im.src.id, im.video.as_ref().map_or(-1.0, |v| v.time)),
+            _ => (0, -1.0),
+        };
+        match *st {
+            None if self.frames == 60 => {
+                let Some(vid) = self.sel else { return };
+                let w = self.doc.get(vid).map(|l| crate::anim::key_of(l, 0.0).center).map_or(Pos2::ZERO, |c| pos2(c[0], c[1]));
+                self.doc.timeline.on = true;
+                self.mask_button(vid);
+                let Some(mid) = self.sel else { return };
+                self.set_tool(Tool::Select);
+                self.wand = Some(mid);
+                self.wand_mode = 2;
+                self.commit_if_idle(false);
+                eprintln!("sp: video {vid} mask {mid} at {w:?}, frame {:?}", src(self, vid));
+                *st = Some((0, self.now, w, mid));
+            }
+            Some((0, t, w, mid)) => {
+                self.scissor_ahead(ctx, mid, w);
+                if self.scissor_pre.is_some() && self.now - t > 1.0 {
+                    let vid = self.doc.get(mid).and_then(|l| l.mask_of).unwrap_or(0);
+                    eprintln!("sp: map ahead, key {}, frame {:?}; play", self.trace_key(), src(self, vid));
+                    // DV_SCISSOR_PLAY=2: an outline already begun before playing
+                    if std::env::var("DV_SCISSOR_PLAY").is_ok_and(|v| v == "2") {
+                        self.scissor_click(mid, w + vec2(-60.0, -40.0), true, false);
+                        eprintln!("sp: outline begun before playing");
+                    }
+                    self.tl_toggle_play();
+                    *st = Some((1, self.now, w, mid));
+                }
+            }
+            Some((1, t, w, mid)) if self.now - t > 1.5 => {
+                self.tl_toggle_play();
+                let vid = self.doc.get(mid).and_then(|l| l.mask_of).unwrap_or(0);
+                eprintln!("sp: stopped at {:.3}, frame {:?}", self.doc.timeline.time, src(self, vid));
+                *st = Some((2, self.now, w, mid));
+            }
+            Some((2, t, w, mid)) => {
+                // the pointer rests on the canvas
+                self.scissor_ahead(ctx, mid, w);
+                if self.now - t > 1.0 {
+                    let vid = self.doc.get(mid).and_then(|l| l.mask_of).unwrap_or(0);
+                    let pre = self.scissor_pre.as_ref().map(|(_, r, m)| (*r, m.print_key()));
+                    let wire = self.scissor.as_ref().and_then(|sc| Some((sc.wire.as_ref()?.map.print_key(), *sc.pts.last()?)));
+                    eprintln!("sp: outline's own map before the click {wire:?}");
+                    eprintln!("sp: before click: key {}, pre {:?}, frame {:?}", self.trace_key(), pre, src(self, vid));
+                    self.scissor_click(mid, w, true, false);
+                    let used = self.scissor.as_ref().and_then(|sc| sc.wire.as_ref()).map(|wr| (wr.map.print_key(), wr.map.cell, wr.map.origin));
+                    let cell = self.mask_space(mid).map_or(1.0, |m| m.s);
+                    let fresh = self.scissor_picture(mid, w, cell).map(|(pm, reg)| crate::segment::EdgeMap::new(pm.data(), pm.width() as usize, pm.height() as usize, reg.min, cell));
+                    let fresh = fresh.map(|m| (m.print_key(), m.cell, m.origin));
+                    eprintln!("sp: click used {used:?}\nsp: fresh now  {fresh:?}\nsp: same {}", used.map(|u| u.0) == fresh.map(|f| f.0));
+                    if let Some((wire, at)) = wire {
+                        let here = self.scissor_picture(mid, at, cell).map(|(pm, reg)| crate::segment::EdgeMap::new(pm.data(), pm.width() as usize, pm.height() as usize, reg.min, cell).print_key());
+                        eprintln!("sp: outline's map before the click was this picture's: {}", Some(wire) == here);
+                    }
+                    eprintln!("sp: done");
+                    *st = Some((3, 0.0, w, mid));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// DV_CANCEL_CHECK=1: each kind of drag begun, moved and given up on the
     /// open project; prints whether it changed the document and whether
     /// giving it up brought everything back, without an undo step.
@@ -3706,13 +3782,13 @@ impl App {
     /// The edge map of what lies under the masked layer around `at`: the one
     /// the outline has when `at` is well inside it, else a new one.
     fn scissor_map(&mut self, mid: LayerId, at: Pos2) -> Option<std::sync::Arc<crate::segment::EdgeMap>> {
-        let keep = self.scissor.as_ref().filter(|sc| sc.mid == mid).and_then(|sc| sc.wire.as_ref()).map(|wr| wr.map.clone());
+        let now = self.trace_key();
+        let keep = self.scissor.as_ref().filter(|sc| sc.mid == mid && sc.key == now).and_then(|sc| sc.wire.as_ref()).map(|wr| wr.map.clone());
         if let Some(m) = keep.filter(|m| m.holds(at, SCISSOR_MARGIN)) {
             return Some(m);
         }
         // a photo mask is searched on its photo's own pixels
         let cell = self.mask_space(mid).map_or(1.0, |m| m.s);
-        let now = self.trace_key();
         let fits = |m: LayerId, rev: u64, c: f32| m == mid && rev == now && (c - cell).abs() <= cell * 1e-6;
         // made ahead round the pointer, or about to be
         if self.scissor_rx.as_ref().is_some_and(|a| fits(a.mid, a.rev, a.cell) && a.reg.shrink(SCISSOR_MARGIN * cell).contains(at)) {
@@ -3755,7 +3831,7 @@ impl App {
         let rev = self.trace_key();
         // the next one starts well before the pointer leaves the one in use
         let near = |m: &crate::segment::EdgeMap| (m.cell - cell).abs() <= cell * 1e-6 && m.holds(w, SCISSOR_MARGIN * 1.5);
-        let wire = self.scissor.as_ref().filter(|sc| sc.mid == mid).and_then(|sc| sc.wire.as_ref()).is_some_and(|wr| near(&wr.map));
+        let wire = self.scissor.as_ref().filter(|sc| sc.mid == mid && sc.key == rev).and_then(|sc| sc.wire.as_ref()).is_some_and(|wr| near(&wr.map));
         if wire || self.scissor_pre.as_ref().is_some_and(|(i, r, m)| *i == mid && *r == rev && near(m)) {
             return;
         }
@@ -3791,6 +3867,7 @@ impl App {
     /// wire to it; near the first anchor it closes. Starts an outline when
     /// none is in progress.
     fn scissor_click(&mut self, mid: LayerId, w: Pos2, on: bool, refine: bool) {
+        self.scissor_rewire();
         let near_first = self.scissor.as_ref().is_some_and(|sc| sc.mid == mid && sc.pts.len() > 2 && (sc.pts[0] - w).length() * self.zoom < 10.0);
         if near_first {
             self.scissor_close(refine);
@@ -3801,6 +3878,7 @@ impl App {
         }
         let (p, map) = self.scissor_anchor_at(mid, w);
         let wire = map.and_then(|m| crate::segment::LiveWire::new(m, p));
+        let key = self.trace_key();
         match self.scissor.take() {
             Some(mut sc) if sc.mid == mid => {
                 if let Some(wr) = sc.wire.as_mut() {
@@ -3813,12 +3891,13 @@ impl App {
                 }
                 sc.anchors.push(*sc.pts.last().unwrap_or(&p));
                 sc.wire = wire;
+                sc.key = key;
                 sc.last.clear();
                 sc.age.clear();
                 self.scissor = Some(sc);
             }
             _ => {
-                self.scissor = Some(Scissor { mid, on, pts: vec![p], sig: vec![0.0], anchors: vec![p], wire, last: Vec::new(), age: Vec::new() });
+                self.scissor = Some(Scissor { mid, on, pts: vec![p], sig: vec![0.0], anchors: vec![p], wire, key, last: Vec::new(), age: Vec::new() });
                 self.status = crate::i18n::tr("가위 · 끌기: 경계 따라 자동 · 우클릭: 앵커 · 첫 점/Enter: 닫기 · Esc: 취소").into();
             }
         }
@@ -3828,6 +3907,7 @@ impl App {
     /// and a stretch of it that has stayed put while the pointer moved on is
     /// fixed with an anchor at its end (path cooling).
     fn scissor_trace(&mut self, w: Pos2) {
+        self.scissor_rewire();
         let zoom = self.zoom;
         let cut = {
             let Some(sc) = self.scissor.as_mut() else { return };
@@ -3865,8 +3945,32 @@ impl App {
         };
         let (mid, p) = cut;
         let map = self.scissor_map(mid, p);
+        let key = self.trace_key();
         if let Some(sc) = self.scissor.as_mut() {
             sc.wire = map.and_then(|m| crate::segment::LiveWire::new(m, p));
+            sc.key = key;
+        }
+    }
+
+    /// The picture under an outline in progress has changed (the playhead,
+    /// a video's frame, a layer): its live wire starts again from the last
+    /// point on an edge map of what shows now. Not while playing: the
+    /// picture changes every frame then.
+    fn scissor_rewire(&mut self) {
+        if self.tl_play.is_some() {
+            return;
+        }
+        let Some((mid, key, at)) = self.scissor.as_ref().and_then(|sc| Some((sc.mid, sc.key, *sc.pts.last()?))) else { return };
+        let now = self.trace_key();
+        if key == now {
+            return;
+        }
+        let map = self.scissor_map(mid, at);
+        if let Some(sc) = self.scissor.as_mut() {
+            sc.wire = map.and_then(|m| crate::segment::LiveWire::new(m, at));
+            sc.key = now;
+            sc.last.clear();
+            sc.age.clear();
         }
     }
 
@@ -11887,6 +11991,7 @@ impl App {
             self.scissor_ahead(&ctx, mid, xf.s2w(p));
         }
         // scissors outline in progress
+        self.scissor_rewire();
         if let Some(sc) = &mut self.scissor {
             let hover = ctx.input(|i| i.pointer.hover_pos()).map(|p| xf.s2w(p));
             // the live wire grows towards the pointer a little every frame
@@ -14420,6 +14525,9 @@ impl eframe::App for App {
             crate::glass_gpu::backdrop(&ctx, rs);
         }
         self.late_work(&ctx, ui_t0);
+        if std::env::var_os("DV_SCISSOR_PLAY").is_some() {
+            self.scissor_play_check(&ctx);
+        }
         if self.frames <= 40 && std::env::var_os("DV_CANCEL_CHECK").is_some() {
             ctx.request_repaint();
             if self.frames == 40 {

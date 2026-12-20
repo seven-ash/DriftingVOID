@@ -507,6 +507,15 @@ const Z_MIN: f32 = 0.08;
 const SAMPLE_VAR: f32 = 0.375;
 
 impl EdgeMap {
+    /// A hash of the picture's gradients (debug checks: two maps of one picture).
+    pub fn print_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.w, self.h, self.origin.x.to_bits(), self.origin.y.to_bits(), self.cell.to_bits()).hash(&mut h);
+        self.grad.iter().for_each(|g| g.to_bits().hash(&mut h));
+        h.finish()
+    }
+
     /// `rgba`: the picture over `w`×`h` cells (premultiplied over black is fine).
     pub fn new(rgba: &[u8], w: usize, h: usize, origin: egui::Pos2, cell: f32) -> Self {
         let n = w * h;
