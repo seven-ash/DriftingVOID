@@ -221,13 +221,15 @@ fn fits(t: &wgpu::Texture, w: u32, h: u32) -> bool {
     t.width() == w.max(1) && t.height() == h.max(1)
 }
 
-/// The blur chain for a `w`×`h` picture (kept while the size holds).
-fn blurred(device: &wgpu::Device, old: Option<Blurred>, w: u32, h: u32) -> Blurred {
-    let (hw, hh, qw, qh) = ((w / 2).max(1), (h / 2).max(1), (w / 4).max(1), (h / 4).max(1));
-    match old {
-        Some(b) if fits(&b.half, hw, hh) && fits(&b.quarter, qw, qh) => b,
-        _ => Blurred { half: texture(device, hw, hh), quarter: texture(device, qw, qh), tmp: texture(device, qw, qh) },
-    }
+/// The blur chain for a `w`×`h` picture.
+fn blurred(device: &wgpu::Device, w: u32, h: u32) -> Blurred {
+    let (qw, qh) = (w / 4, h / 4);
+    Blurred { half: texture(device, w / 2, h / 2), quarter: texture(device, qw, qh), tmp: texture(device, qw, qh) }
+}
+
+/// Is `b` the chain for a `w`×`h` picture (kept while the size holds)?
+fn blur_fits(b: &Blurred, w: u32, h: u32) -> bool {
+    fits(&b.half, w / 2, h / 2) && fits(&b.quarter, w / 4, h / 4)
 }
 
 /// One full-screen pass of `pipe` from `src` into `dst`.
@@ -277,7 +279,9 @@ pub fn update(rs: &egui_wgpu::RenderState, canvas: &wgpu::Texture, id: egui::Tex
     let mut r = rs.renderer.write();
     let Some(res) = r.callback_resources.get_mut::<Res>() else { return };
     let (w, h) = (canvas.width(), canvas.height());
-    res.canvas = Some(blurred(device, res.canvas.take(), w, h));
+    if !res.canvas.as_ref().is_some_and(|b| blur_fits(b, w, h)) {
+        res.canvas = Some(blurred(device, w, h));
+    }
     res.canvas_id = Some(id);
     let mut enc = device.create_command_encoder(&Default::default());
     blur_into(device, res, &mut enc, &canvas.create_view(&Default::default()), res.canvas.as_ref().unwrap());
@@ -414,7 +418,7 @@ fn backdrop_inner(ctx: &egui::Context, rs: &egui_wgpu::RenderState) {
             res.overlay = Some((target_texture(device, target, fw, fh, msaa), target_texture(device, target, fw, fh, 1), texture(device, (fw / 2).max(1), (fh / 2).max(1))));
         }
         while res.grabs.len() < cutoffs.len() {
-            let b = blurred(device, None, fw, fh);
+            let b = blurred(device, fw, fh);
             let screen = target_texture(device, target, fw, fh, 1);
             res.grabs.push(Grab { msaa: target_texture(device, target, fw, fh, msaa), view: raw_view(&screen), screen, blur: b });
         }
@@ -424,8 +428,9 @@ fn backdrop_inner(ctx: &egui::Context, rs: &egui_wgpu::RenderState) {
                 g.screen = target_texture(device, target, fw, fh, 1);
                 g.view = raw_view(&g.screen);
             }
-            let b = std::mem::replace(&mut g.blur, blurred(device, None, 1, 1));
-            g.blur = blurred(device, Some(b), fw, fh);
+            if !blur_fits(&g.blur, fw, fh) {
+                g.blur = blurred(device, fw, fh);
+            }
         }
         res.grab_n = cutoffs.len();
         res.overlay_on = !overlay.is_empty();

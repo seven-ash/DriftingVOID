@@ -47,7 +47,16 @@ pub struct Nv12 {
 }
 
 impl Nv12 {
+    /// All of its picture is there (an even width, a chroma row for every two).
+    pub fn whole(&self) -> bool {
+        let (w, h) = (self.w as usize, self.h as usize);
+        w > 0 && h > 0 && w % 2 == 0 && self.data.len() >= w * h + w * h.div_ceil(2)
+    }
+
     pub fn to_rgba(&self) -> image::RgbaImage {
+        if !self.whole() {
+            return image::RgbaImage::new(self.w, self.h);
+        }
         let (w, h) = (self.w as usize, self.h as usize);
         let (ys, uvs) = self.data.split_at(w * h);
         let mut out = vec![255u8; w * h * 4];

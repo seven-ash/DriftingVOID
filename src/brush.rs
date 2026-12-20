@@ -299,7 +299,9 @@ impl Painting {
         }
     }
 
-    /// Takes the stroke back out (Esc).
+    /// Takes the stroke back out (the app goes back to the document from
+    /// before the stroke; kept for the tests of the engine).
+    #[cfg(test)]
     pub fn cancel(self, layer: &mut crate::raster::RasterLayer) {
         match self {
             Painting::Pixels(st) => st.cancel(layer),

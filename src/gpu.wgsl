@@ -714,14 +714,18 @@ fn fs_fx(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         var ws = 0.0;
         for (var k = 0; k <= n; k++) {
             let t = (f32(k) / f32(max(n, 1)) - 0.5) * u.h0.z;
-            let p = vec2f(q) + 0.5 + u.h0.xy * t - 0.5;
-            let i = vec2i(floor(p));
+            let at = vec2f(q) + 0.5 + u.h0.xy * t - 0.5;
             // past the picture's edge nothing is known: left out, as the blur
-            if i.x < 0 || i.y < 0 || i.x + 1 >= d.x || i.y + 1 >= d.y {
+            // (a hair of room: the last column and row are in it)
+            let last = vec2f(d - vec2i(1));
+            if any(at < vec2f(-1e-3)) || any(at > last + 1e-3) {
                 continue;
             }
+            let p = clamp(at, vec2f(0.0), last);
+            let i = vec2i(floor(p));
+            let j = min(i + vec2i(1), d - vec2i(1));
             let f = p - floor(p);
-            let s = mix(mix(textureLoad(tex0, i, 0), textureLoad(tex0, i + vec2i(1, 0), 0), f.x), mix(textureLoad(tex0, i + vec2i(0, 1), 0), textureLoad(tex0, i + vec2i(1, 1), 0), f.x), f.y);
+            let s = mix(mix(textureLoad(tex0, i, 0), textureLoad(tex0, vec2i(j.x, i.y), 0), f.x), mix(textureLoad(tex0, vec2i(i.x, j.y), 0), textureLoad(tex0, j, 0), f.x), f.y);
             acc += s;
             ws += 1.0;
         }

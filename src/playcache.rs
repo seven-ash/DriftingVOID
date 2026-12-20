@@ -527,10 +527,31 @@ fn layer_print(i: usize, l: &crate::doc::Layer) -> u64 {
     }
     match &l.kind {
         LayerKind::Text(t) => (t.blend as u8).hash(&mut h),
-        LayerKind::Raster(r) => (r.blend as u8).hash(&mut h),
+        LayerKind::Raster(r) => {
+            (r.blend as u8).hash(&mut h);
+            // recorded strokes: what shows at each moment, not only the end
+            for rec in &r.recs {
+                (rec.start.to_bits(), json(&rec.params)).hash(&mut h);
+                rec.pts.iter().flatten().chain(&rec.times).for_each(|x| x.to_bits().hash(&mut h));
+            }
+            let base = r.rec_base.as_ref().map(|b| {
+                b.iter().fold(b.len() as u64, |acc, (k, t)| {
+                    let mut th = std::collections::hash_map::DefaultHasher::new();
+                    (k, t.rev).hash(&mut th);
+                    acc.wrapping_add(th.finish())
+                })
+            });
+            base.hash(&mut h);
+        }
+        LayerKind::Vector(v) => {
+            for rec in v.strokes.iter().filter_map(|s| s.rec.as_ref()) {
+                rec.start.to_bits().hash(&mut h);
+                rec.times.iter().for_each(|x| x.to_bits().hash(&mut h));
+            }
+        }
         _ => {}
     }
-    (l.opacity.to_bits(), l.visible, l.mask_of, l.mask_invert, l.group).hash(&mut h);
+    (l.opacity.to_bits(), l.visible, l.mask_of, l.mask_invert, l.mask_res.to_bits(), l.group).hash(&mut h);
     json(&l.anim).hash(&mut h);
     json(&l.place).hash(&mut h);
     json(&l.mask_anchor).hash(&mut h);
@@ -545,7 +566,10 @@ fn json<T: serde::Serialize>(v: &T) -> String {
 fn worker(rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
     let mut job: Option<Job> = None;
     let mut feeds: HashMap<LayerId, crate::vexport::Feed> = HashMap::new();
-    let mut feeds_of: usize = 0;
+    // the document the decoders are for. A weak hold: the address stays
+    // taken, so another document is never mistaken for it, and its pictures
+    // are not kept
+    let mut feeds_of: std::sync::Weak<Document> = Default::default();
     loop {
         if job.is_none() {
             match rx.recv() {
@@ -562,10 +586,9 @@ fn worker(rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Msg>, ctx: egui::Context) {
             job = None;
             continue;
         }
-        let doc_ptr = Arc::as_ptr(&j.doc) as usize;
-        if doc_ptr != feeds_of {
+        if !std::ptr::eq(feeds_of.as_ptr(), Arc::as_ptr(&j.doc)) {
             feeds = crate::vexport::feeds_for(&j.doc, true);
-            feeds_of = doc_ptr;
+            feeds_of = Arc::downgrade(&j.doc);
         }
         let idx = j.frames.remove(0);
         let t = idx as f64 / j.fps;

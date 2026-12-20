@@ -597,6 +597,7 @@ impl RasterStroke {
     }
 
     /// Restores the layer to the pre-stroke state.
+    #[cfg(test)]
     pub fn cancel(self, layer: &mut RasterLayer) {
         for (key, orig) in self.orig {
             match orig {

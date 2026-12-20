@@ -2092,7 +2092,6 @@ impl Gpu {
         let p = self.pages.entry(layer.id).or_insert_with(|| Paged { pages: HashMap::new(), used: frame });
         p.used = frame;
         p.pages.retain(|k, _| want.contains_key(k));
-        let blank = vec![0u8; (TILE * TILE * 4) as usize];
         let mut out = Vec::new();
         for (pk, keys) in want {
             let page = p.pages.entry(pk).or_insert_with(|| {
@@ -2118,6 +2117,7 @@ impl Gpu {
             };
             // tiles gone: cleared; tiles new or changed: uploaded
             let gone: Vec<(i32, i32)> = page.revs.keys().copied().filter(|k| !r.tiles.contains_key(k)).collect();
+            let blank = if gone.is_empty() { Vec::new() } else { vec![0u8; (TILE * TILE * 4) as usize] };
             for k in gone {
                 put(&self.queue, &page.tex, k, &blank);
                 page.revs.remove(&k);
@@ -2169,7 +2169,6 @@ impl Gpu {
         }
         let a = self.atlases.get_mut(&layer.id).unwrap();
         a.used = frame;
-        let blank = vec![0u8; (TILE * TILE * 4) as usize];
         let put = |q: &wgpu::Queue, a: &Atlas, key: (i32, i32), px: &[u8]| {
             q.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &a.tex, mip_level: 0, origin: wgpu::Origin3d { x: ((key.0 - a.t0.0) * TILE) as u32, y: ((key.1 - a.t0.1) * TILE) as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
@@ -2180,6 +2179,7 @@ impl Gpu {
         };
         // tiles gone: cleared; tiles new or changed: uploaded
         let gone: Vec<(i32, i32)> = a.revs.keys().copied().filter(|k| !r.tiles.contains_key(k)).collect();
+        let blank = if gone.is_empty() { Vec::new() } else { vec![0u8; (TILE * TILE * 4) as usize] };
         for k in gone {
             put(&self.queue, a, k, &blank);
             a.revs.remove(&k);

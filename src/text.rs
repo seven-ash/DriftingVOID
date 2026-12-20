@@ -112,18 +112,11 @@ pub fn layout(t: &TextLayer) -> TextLayout {
     let pad = pad_for(t);
     let maxw = if t.wrap > 0.0 { (t.wrap - pad.x * 2.0).max(t.size) } else { 0.0 };
 
-    let width_of = |chars: &[char]| -> f32 {
-        let mut x = 0.0;
-        let mut prev: Option<GlyphId> = None;
-        for &c in chars {
-            let g = font.glyph_id(c);
-            if let Some(p) = prev {
-                x += sf.kern(p, g);
-            }
-            x += sf.h_advance(g);
-            prev = Some(g);
-        }
-        x
+    // a line's width grows by what each character adds (measuring the line
+    // again for every one took the square of its length)
+    let step = |(x, prev): (f32, Option<GlyphId>), c: char| {
+        let g = font.glyph_id(c);
+        (x + prev.map_or(0.0, |p| sf.kern(p, g)) + sf.h_advance(g), Some(g))
     };
 
     // lines of (char, its index in the text), each with the index it starts at
@@ -132,12 +125,16 @@ pub fn layout(t: &TextLayer) -> TextLayout {
     for para in t.text.split('\n') {
         let mut start = idx;
         let mut cur: Vec<(char, usize)> = Vec::new();
+        let mut wide = (0.0, None);
         for ch in para.chars() {
             cur.push((ch, idx));
             idx += 1;
-            let chars: Vec<char> = cur.iter().map(|x| x.0).collect();
-            if maxw > 0.0 && cur.len() > 1 && width_of(&chars) > maxw {
-                let space = chars[..cur.len() - 1].iter().rposition(|c| *c == ' ').filter(|&i| i > 0);
+            if maxw <= 0.0 {
+                continue;
+            }
+            wide = step(wide, ch);
+            if cur.len() > 1 && wide.0 > maxw {
+                let space = cur[..cur.len() - 1].iter().rposition(|c| c.0 == ' ').filter(|&i| i > 0);
                 if let Some(sp) = space {
                     let rest = cur.split_off(sp + 1);
                     cur.pop();
@@ -149,6 +146,8 @@ pub fn layout(t: &TextLayer) -> TextLayout {
                     lines.push((start, std::mem::replace(&mut cur, vec![last])));
                     start = last.1;
                 }
+                // what went over to the next line
+                wide = cur.iter().fold((0.0, None), |w, c| step(w, c.0));
             }
         }
         lines.push((start, cur));
@@ -302,19 +301,24 @@ pub fn glyph_path(pb: &mut PathBuilder, font: &FontArc, gid: GlyphId, at: (f32, 
     }
 }
 
+/// Pixels for a length, with one to spare; at most what a picture takes.
+fn px_side(v: f32) -> u32 {
+    (v.ceil() as u32).saturating_add(1).min(16384)
+}
+
 /// Renders the text box at `scale` into a new pixmap. `frac` is a sub-pixel
 /// offset of the box origin inside the pixmap.
 pub fn render(t: &TextLayer, lay: &TextLayout, scale: f32, frac: Vec2) -> Option<Pixmap> {
-    let w = ((lay.size.x * scale + frac.x).ceil() as u32 + 1).min(16384);
-    let h = ((lay.size.y * scale + frac.y).ceil() as u32 + 1).min(16384);
+    let w = px_side(lay.size.x * scale + frac.x);
+    let h = px_side(lay.size.y * scale + frac.y);
     render_into(t, lay, scale, frac, w, h)
 }
 
 /// Renders only `win` (box-local units, from the box's top-left) of the text
 /// box at `scale`: long boxes stay sharp without one huge texture.
 pub fn render_window(t: &TextLayer, lay: &TextLayout, scale: f32, win: Rect) -> Option<Pixmap> {
-    let w = (win.width() * scale).ceil() as u32 + 1;
-    let h = (win.height() * scale).ceil() as u32 + 1;
+    let w = px_side(win.width() * scale);
+    let h = px_side(win.height() * scale);
     render_into(t, lay, scale, -win.min.to_vec2() * scale, w, h)
 }
 
@@ -379,7 +383,7 @@ fn render_into(t: &TextLayer, lay: &TextLayout, scale: f32, frac: Vec2, w: u32, 
             if a <= 0.0 {
                 return;
             }
-            let i = ((yy * pw + xx) * 4) as usize;
+            let i = (yy as usize * pw as usize + xx as usize) * 4;
             for k in 0..3 {
                 data[i + k] = (col[k] * a + data[i + k] as f32 * (1.0 - a)).round().min(255.0) as u8;
             }
@@ -392,6 +396,62 @@ fn render_into(t: &TextLayer, lay: &TextLayout, scale: f32, frac: Vec2, w: u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines break where measuring the whole line at every character breaks
+    /// them (as it was done before), and a long line takes no square time.
+    #[test]
+    fn lines_break_as_measured_whole() {
+        let mk = |text: &str, wrap: f32| TextLayer { pos: Pos2::ZERO, text: text.into(), size: 40.0, color: egui::Color32::WHITE, family: String::new(), style: String::new(), bg: None, wrap, rotation: 0.0, blend: Default::default(), align: Default::default(), look: Default::default() };
+        let texts = ["AVAVA To Wa. The quick brown fox jumps over the lazy dog, again and again.", "가나다라마바사아자차카타파하 한글 줄바꿈 시험입니다", "a  b   c    d     e", "Wwwwwwwwwwwwwwwwwwwwwwwww\nnext para here", " lead", ""];
+        for text in texts {
+            for wrap in [30.0, 90.0, 171.3, 400.0] {
+                let t = mk(text, wrap);
+                let font = &font_for(&t);
+                let sf = font.as_scaled(em_scale(font, t.size));
+                let width = |l: &[(char, usize)]| {
+                    let (mut x, mut prev) = (0.0f32, None);
+                    for (c, _) in l {
+                        let g = font.glyph_id(*c);
+                        x += prev.map_or(0.0, |p| sf.kern(p, g));
+                        x += sf.h_advance(g);
+                        prev = Some(g);
+                    }
+                    x
+                };
+                // the characters each line starts at
+                let (mut want, mut idx) = (Vec::new(), 0);
+                for para in text.split('\n') {
+                    let (mut start, mut cur) = (idx, Vec::<(char, usize)>::new());
+                    for ch in para.chars() {
+                        cur.push((ch, idx));
+                        idx += 1;
+                        if cur.len() > 1 && width(&cur) > wrap.max(t.size) {
+                            want.push(start);
+                            let at = cur[..cur.len() - 1].iter().rposition(|c| c.0 == ' ').filter(|&i| i > 0).map_or(cur.len() - 1, |i| i + 1);
+                            cur = cur.split_off(at);
+                            start = cur.first().map_or(idx, |c| c.1);
+                        }
+                    }
+                    want.push(start);
+                    idx += 1;
+                }
+                let lay = layout(&t);
+                let top = lay.carets[0].1;
+                let mut got: Vec<usize> = Vec::new();
+                for (i, c) in lay.carets.iter().enumerate() {
+                    if ((c.1 - top) / lay.line_h).round() as usize == got.len() {
+                        got.push(i);
+                    }
+                }
+                assert_eq!(got, want, "{text:?} at {wrap}");
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let lay = layout(&mk(&"ab ".repeat(20_000), 0.0));
+        assert_eq!(lay.carets.len(), 60_001);
+        layout(&mk(&"ab ".repeat(20_000), 1e9));
+        assert!(t0.elapsed().as_secs_f32() < 2.0, "{:?}", t0.elapsed());
+    }
 
     #[test]
     fn box_holds_every_glyph() {

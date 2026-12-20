@@ -7,6 +7,8 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -69,12 +71,33 @@ pub fn decode(path: &Path, rate: u32) -> Result<AudioData, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if out.stdout.len() < 8 {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().last().unwrap_or(crate::i18n::tr("소리 트랙 없음")).to_string());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // what it says of errors is read beside the sound (a full pipe would stop it)
+    let said = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = e.read_to_end(&mut b);
+            String::from_utf8_lossy(&b).to_string()
+        })
+    });
+    // turned into samples as it comes: not held twice
+    let mut samples: Vec<f32> = Vec::new();
+    if let Some(mut o) = child.stdout.take() {
+        let mut buf = vec![0u8; 1 << 16];
+        let mut held = 0;
+        while let Ok(n @ 1..) = o.read(&mut buf[held..]) {
+            let have = held + n;
+            let whole = have / 4 * 4;
+            samples.extend(buf[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            buf.copy_within(whole..have, 0);
+            held = have - whole;
+        }
     }
-    let samples: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let _ = child.wait();
+    let said = said.and_then(|h| h.join().ok()).unwrap_or_default();
+    if samples.len() < 2 {
+        return Err(said.lines().last().unwrap_or(crate::i18n::tr("소리 트랙 없음")).to_string());
+    }
     Ok(AudioData::from_samples(rate, samples))
 }
 
@@ -137,11 +160,91 @@ struct Mix {
     voices: Vec<Voice>,
     playing: bool,
     pos: f64,
-    /// When the device last asked for samples (or play began): a device that
-    /// has gone stops asking, and its position stops with it.
-    fed: std::time::Instant,
+}
+
+/// What the sound thread and the interface share. The interface asks for the
+/// position every frame, so that is beside the lock: the lock is only taken
+/// by the interface to start or stop, and then briefly.
+struct Shared {
+    mix: Mutex<Mix>,
+    /// `Mix::pos` as bits.
+    pos: AtomicU64,
+    /// When the device last asked for samples (or play began), in ms since
+    /// `t0`: a device that has gone stops asking, and its position stops.
+    fed: AtomicU64,
+    t0: std::time::Instant,
+    /// Playing something.
+    sounding: AtomicBool,
     /// The device reported an error (unplugged, the default changed).
-    broken: bool,
+    broken: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            mix: Mutex::new(Mix { voices: Vec::new(), playing: false, pos: 0.0 }),
+            pos: AtomicU64::new(0),
+            fed: AtomicU64::new(0),
+            t0: std::time::Instant::now(),
+            sounding: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    fn stalled(&self) -> bool {
+        self.now().saturating_sub(self.fed.load(Ordering::Acquire)) > STALL.as_millis() as u64
+    }
+
+    /// Other voices from `pos` on (None: silence). The old ones, which may
+    /// hold the last of a long sound, are dropped after the lock is let go:
+    /// freeing them under it made the sound thread wait.
+    fn set(&self, voices: Vec<Voice>, pos: Option<f64>) {
+        let old = {
+            let mut m = self.mix.lock().unwrap_or_else(|e| e.into_inner());
+            m.playing = pos.is_some();
+            if let Some(p) = pos {
+                m.pos = p;
+                self.pos.store(p.to_bits(), Ordering::Release);
+            }
+            self.fed.store(self.now(), Ordering::Release);
+            self.sounding.store(m.playing && !voices.is_empty(), Ordering::Release);
+            std::mem::replace(&mut m.voices, voices)
+        };
+        drop(old);
+    }
+
+    /// Fills `out` (frames of `ch` samples), `dt` seconds a frame.
+    fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(&self, out: &mut [T], ch: usize, dt: f64) {
+        let Ok(mut m) = self.mix.lock() else {
+            out.iter_mut().for_each(|s| *s = T::from_sample(0.0));
+            return;
+        };
+        self.fed.store(self.now(), Ordering::Release);
+        for frame in out.chunks_mut(ch.max(1)) {
+            let (l, r) = if m.playing {
+                let t = m.pos;
+                let s = mix_at(&m.voices, t);
+                m.pos = t + dt;
+                s
+            } else {
+                (0.0, 0.0)
+            };
+            if frame.len() == 1 {
+                frame[0] = T::from_sample((l + r) * 0.5);
+            } else {
+                frame[0] = T::from_sample(l);
+                frame[1] = T::from_sample(r);
+                for x in frame.iter_mut().skip(2) {
+                    *x = T::from_sample(0.0);
+                }
+            }
+        }
+        self.pos.store(m.pos.to_bits(), Ordering::Release);
+    }
 }
 
 /// Without samples asked for this long while playing, the device counts as gone.
@@ -150,7 +253,7 @@ const STALL: std::time::Duration = std::time::Duration::from_millis(600);
 /// The default output device, playing a set of voices from a position.
 pub struct Output {
     _stream: cpal::Stream,
-    mix: Arc<Mutex<Mix>>,
+    mix: Arc<Shared>,
     pub rate: u32,
 }
 
@@ -161,7 +264,7 @@ impl Output {
         let sup = dev.default_output_config().map_err(|e| e.to_string())?;
         let rate = sup.sample_rate();
         let ch = sup.channels() as usize;
-        let mix = Arc::new(Mutex::new(Mix { voices: Vec::new(), playing: false, pos: 0.0, fed: std::time::Instant::now(), broken: false }));
+        let mix = Arc::new(Shared::new());
         let config = sup.config();
         let stream = match sup.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&dev, config, ch, rate, mix.clone()),
@@ -175,35 +278,28 @@ impl Output {
     }
 
     pub fn play(&self, voices: Vec<Voice>, pos: f64) {
-        if let Ok(mut m) = self.mix.lock() {
-            m.voices = voices;
-            m.pos = pos;
-            m.playing = true;
-            m.fed = std::time::Instant::now();
-        }
+        self.mix.set(voices, Some(pos));
     }
 
     /// The device is gone (it reported an error, or stopped asking for
     /// samples while playing): this output is to be dropped and opened again.
     pub fn broken(&self) -> bool {
-        self.mix.lock().map_or(true, |m| m.broken || (m.playing && !m.voices.is_empty() && m.fed.elapsed() > STALL))
+        self.mix.broken.load(Ordering::Acquire) || (self.mix.sounding.load(Ordering::Acquire) && self.mix.stalled())
     }
 
     pub fn stop(&self) {
-        if let Ok(mut m) = self.mix.lock() {
-            m.playing = false;
-            m.voices.clear();
-        }
+        self.mix.set(Vec::new(), None);
     }
 
     /// Timeline position while playing (None once the device is gone: the
     /// caller's own clock carries on).
     pub fn pos(&self) -> Option<f64> {
-        self.mix.lock().ok().filter(|m| m.playing && !m.voices.is_empty() && !m.broken && m.fed.elapsed() <= STALL).map(|m| m.pos)
+        let m = &self.mix;
+        (m.sounding.load(Ordering::Acquire) && !self.broken()).then(|| f64::from_bits(m.pos.load(Ordering::Acquire)))
     }
 }
 
-fn build<T>(dev: &cpal::Device, config: cpal::StreamConfig, ch: usize, rate: u32, mix: Arc<Mutex<Mix>>) -> Result<cpal::Stream, String>
+fn build<T>(dev: &cpal::Device, config: cpal::StreamConfig, ch: usize, rate: u32, mix: Arc<Shared>) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
@@ -211,37 +307,10 @@ where
     let on_err = mix.clone();
     dev.build_output_stream(
         config,
-        move |out: &mut [T], _| {
-            let Ok(mut m) = mix.lock() else {
-                out.iter_mut().for_each(|s| *s = T::from_sample(0.0));
-                return;
-            };
-            m.fed = std::time::Instant::now();
-            for frame in out.chunks_mut(ch.max(1)) {
-                let (l, r) = if m.playing {
-                    let t = m.pos;
-                    let s = mix_at(&m.voices, t);
-                    m.pos = t + dt;
-                    s
-                } else {
-                    (0.0, 0.0)
-                };
-                if frame.len() == 1 {
-                    frame[0] = T::from_sample((l + r) * 0.5);
-                } else {
-                    frame[0] = T::from_sample(l);
-                    frame[1] = T::from_sample(r);
-                    for x in frame.iter_mut().skip(2) {
-                        *x = T::from_sample(0.0);
-                    }
-                }
-            }
-        },
+        move |out: &mut [T], _| mix.fill(out, ch, dt),
         move |e| {
             eprintln!("audio: {e}");
-            if let Ok(mut m) = on_err.lock() {
-                m.broken = true;
-            }
+            on_err.broken.store(true, Ordering::Release);
         },
         None,
     )
@@ -251,6 +320,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file read as it comes gives every sample once, in order. Skipped
+    /// without ffmpeg.
+    #[test]
+    fn decoding_gives_every_sample() {
+        let Some(t) = crate::video::tools() else { return };
+        let p = std::env::temp_dir().join(format!("dv_decode_{}.wav", std::process::id()));
+        // 1.5 s of a tone, long enough for several reads
+        let made = Command::new(&t.ffmpeg).args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=100:r=48000:d=1.5", "-ac", "2"]).arg(&p).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        let d = decode(&p, 48_000).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(d.samples.len(), 144_000);
+        assert!(d.samples.chunks_exact(2).all(|c| c[0] == c[1]), "left and right stay in step");
+        let most = d.samples.windows(3).step_by(2).map(|w| (w[2] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(most < 0.01, "no jump between reads: {most}");
+        assert!(decode(std::path::Path::new("no such file.wav"), 48_000).is_err());
+    }
+
+    /// Without a device: voices play on from where they were put, the
+    /// position is told beside the lock, and stopping lets the sound go at
+    /// once (the sound thread never has the last of it).
+    #[test]
+    fn playing_and_stopping() {
+        let m = Shared::new();
+        let data = ramp(1000, 1.0);
+        let voice = Voice { data: data.clone(), t0: 0.0, src0: 0.0, speed: 1.0, span: (0.0, 1.0), gain: 1.0, env: None, wrap: None };
+        let mut buf = [0.0f32; 200];
+        m.fill(&mut buf, 2, 0.001);
+        assert!(buf.iter().all(|x| *x == 0.0));
+        m.set(vec![voice], Some(0.5));
+        m.fill(&mut buf, 2, 0.001);
+        assert!((buf[0] - 0.5).abs() < 2e-3 && (buf[1] + 0.5).abs() < 2e-3, "{:?}", &buf[..2]);
+        assert!((f64::from_bits(m.pos.load(Ordering::Acquire)) - 0.6).abs() < 1e-9);
+        assert!(m.sounding.load(Ordering::Acquire) && !m.stalled());
+        assert_eq!(Arc::strong_count(&data), 2);
+        m.set(Vec::new(), None);
+        assert_eq!(Arc::strong_count(&data), 1);
+        assert!(!m.sounding.load(Ordering::Acquire));
+    }
 
     fn ramp(rate: u32, secs: f64) -> Arc<AudioData> {
         let n = (rate as f64 * secs) as usize;

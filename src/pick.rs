@@ -90,6 +90,8 @@ pub struct Target {
     pub mask: u64,
     pub res: f32,
     pub pose: Option<[f32; 2]>,
+    /// The layer it follows (a photo mask: whose pixels it has).
+    pub anchor: Option<u64>,
     pub map: Option<MaskMap>,
     pub base: RasterLayer,
 }
@@ -110,15 +112,16 @@ impl Target {
         let crate::doc::LayerKind::Raster(r) = &l.kind else { return Since::Moved };
         // (a photo mask's pixels are the photo's, wherever that went since)
         let turned = matches!((self.pose, l.mask_pose), (Some(a), Some(b)) if a != b);
-        if l.mask_res != self.res || (self.res == 1.0 && (r.offset != self.base.offset || turned)) {
+        if l.mask_res != self.res || l.mask_anchor.map(|a| a.0) != self.anchor || r.offset != self.base.offset || (self.res == 1.0 && turned) {
             return Since::Moved;
         }
         let b = &self.base;
-        let same = r.offset == b.offset
-            && r.tiles.len() == b.tiles.len()
+        let same = r.tiles.len() == b.tiles.len()
             && r.tiles.iter().all(|(k, t)| b.tiles.get(k).is_some_and(|o| Arc::ptr_eq(o, t)))
             && r.strokes.len() == b.strokes.len()
-            && r.recs.len() == b.recs.len();
+            && r.strokes.iter().zip(&b.strokes).all(|(x, y)| Arc::ptr_eq(x, y))
+            && r.recs.len() == b.recs.len()
+            && r.recs.iter().zip(&b.recs).all(|(x, y)| Arc::ptr_eq(x, y));
         if same { Since::Same } else { Since::Painted }
     }
 }
@@ -431,11 +434,17 @@ mod tests {
         let target = |d: &Document| {
             let l = d.get(id).unwrap();
             let LayerKind::Raster(r) = &l.kind else { unreachable!() };
-            Target { mask: id, res: l.mask_res, pose: l.mask_pose, map: None, base: r.clone() }
+            Target { mask: id, res: l.mask_res, pose: l.mask_pose, anchor: l.mask_anchor.map(|a| a.0), map: None, base: r.clone() }
         };
         let t = target(&d);
         assert_eq!(t.since(d.get(id).unwrap()), Since::Same);
         raster(&mut d, &|r| r.set_alpha_world(3, 3, 9));
+        assert_eq!(t.since(d.get(id).unwrap()), Since::Painted);
+        // one stroke taken away and another drawn: as many as before
+        let stroke = |x: f32| Arc::new(crate::brush::BStroke::new(vec![[x, 0.0, 1.0], [x + 5.0, 0.0, 1.0]], crate::raster::BrushParams { color: egui::Color32::WHITE, radius: 1.0, opacity: 1.0, hardness: 1.0, pressure_size: false, pressure_opacity: false, erase: false }));
+        raster(&mut d, &|r| r.strokes.push(stroke(0.0)));
+        let t = target(&d);
+        raster(&mut d, &|r| r.strokes[0] = stroke(50.0));
         assert_eq!(t.since(d.get(id).unwrap()), Since::Painted);
         let t = target(&d);
         raster(&mut d, &|r| r.offset.x += 5.0);
@@ -445,6 +454,10 @@ mod tests {
         let t = target(&d);
         d.get_mut(id).unwrap().mask_pose = Some([1.0, 1.0]);
         assert_eq!(t.since(d.get(id).unwrap()), Since::Same);
+        // set to follow another photo
+        d.get_mut(id).unwrap().mask_anchor = Some((77, [0.0, 0.0]));
+        assert_eq!(t.since(d.get(id).unwrap()), Since::Moved);
+        d.get_mut(id).unwrap().mask_anchor = None;
         d.get_mut(id).unwrap().mask_res = 1.0;
         assert_eq!(t.since(d.get(id).unwrap()), Since::Moved);
     }

@@ -96,6 +96,11 @@ impl<A: 'static> Works<A> {
         self.ready.remove(i).map(|x| x.1)
     }
 
+    /// Results came while the document was held, and wait to be taken in.
+    pub fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     /// Something is still running on `lane` (None: on any).
     pub fn busy(&self, lane: Option<Lane>) -> bool {
         lane.map_or_else(|| self.busy.iter().any(|b| *b > 0), |l| self.busy[l as usize] > 0)
@@ -161,7 +166,9 @@ mod tests {
         // held: only the picture leaving is told of; then the new document's
         drain(&mut w, &mut v, true);
         assert_eq!(v, [3]);
+        assert!(w.has_ready(), "the held one is still there to ask for a frame");
         drain(&mut w, &mut v, false);
         assert_eq!(v, [3, 4]);
+        assert!(!w.has_ready());
     }
 }

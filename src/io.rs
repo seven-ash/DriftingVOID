@@ -521,6 +521,9 @@ fn sanitize(doc: &mut Document) {
     // one layer per id
     let mut seen = std::collections::HashSet::new();
     doc.layers.retain(|l| seen.insert(l.id));
+    // and one group
+    let mut seen = std::collections::HashSet::new();
+    doc.groups.retain(|g| seen.insert(g.id));
     let fix_anim = |a: &mut crate::anim::Anim| {
         a.keys.retain(|k| k.t.is_finite());
         a.keys.sort_by(|x, y| x.t.total_cmp(&y.t));

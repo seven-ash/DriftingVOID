@@ -273,6 +273,38 @@ enum Drag {
     WallCorner { sid: u64, wid: u64, idx: usize },
 }
 
+impl Drag {
+    /// Does it change the document as it goes? (Every kind by name: a new one
+    /// has to say.)
+    fn edits(&self) -> bool {
+        match self {
+            Drag::Pan | Drag::Scissor { .. } | Drag::Zoom { .. } | Drag::Size { .. } | Drag::Marquee { .. } | Drag::Lasso { .. } => false,
+            Drag::Move { .. }
+            | Drag::ScaleImage { .. }
+            | Drag::Rotate { .. }
+            | Drag::ShapePt { .. }
+            | Drag::TextWrap { .. }
+            | Drag::NewShape { .. }
+            | Drag::Crop { .. }
+            | Drag::Frame { .. }
+            | Drag::Raster { .. }
+            | Drag::Vector { .. }
+            | Drag::VErase { .. }
+            | Drag::MoveMany { .. }
+            | Drag::Group { .. }
+            | Drag::SpaceFrame { .. }
+            | Drag::SpaceLine { .. }
+            | Drag::SpaceMask { .. }
+            | Drag::SpaceRef { .. }
+            | Drag::SpaceTape { .. }
+            | Drag::WallRect { .. }
+            | Drag::WallBase { .. }
+            | Drag::Cam { .. }
+            | Drag::WallCorner { .. } => true,
+        }
+    }
+}
+
 /// Which part of a layer a selection covers.
 #[derive(Clone)]
 pub(crate) enum Part {
@@ -1255,8 +1287,8 @@ pub struct App {
     /// DV_LATE: when the work began, the longest frame since, frames.
     late: Option<(std::time::Instant, f64, u32)>,
     edge_rx: Option<std::sync::mpsc::Receiver<(egui::ColorImage, [f32; 4])>>,
-    /// The scissors' edge map made ahead round the pointer (mask, `doc_rev`,
-    /// the map), and the one being made.
+    /// The scissors' edge map made ahead round the pointer (mask,
+    /// `trace_key`, the map), and the one being made.
     scissor_pre: Option<(LayerId, u64, Arc<crate::segment::EdgeMap>)>,
     scissor_rx: Option<ScissorAhead>,
     middle_moved: bool,
@@ -2628,6 +2660,22 @@ impl App {
         self.mask_rect = None;
         self.mask_cut = false;
         self.line_cands = None;
+        self.export = None;
+        // (with an export running, its window stays: it can be stopped there)
+        if self.vjob.is_none() {
+            self.vexport = None;
+        }
+        // a camera is chosen by its id, which another document uses again
+        for r in self.last_export.iter_mut().map(|d| &mut d.region).chain(self.vexport_last.iter_mut().map(|d| &mut d.region)) {
+            if matches!(r, ExportRegion::Camera(_)) {
+                *r = ExportRegion::Content;
+            }
+        }
+        (self.space_mask_draw, self.space_ref_draw, self.space_tape_draw) = (false, false, false);
+        (self.wall_new, self.wall_base_new, self.space_new) = (false, false, false);
+        self.peek = false;
+        self.tab_t0 = None;
+        self.tl_scroll = 0.0;
         self.space_sel = None;
         self.space_line = None;
         self.space_place = None;
@@ -2645,6 +2693,18 @@ impl App {
                 l.place = None;
             }
         }
+        // sounds only the last document used (about 23 MB a minute each)
+        let used: std::collections::HashSet<&str> = self
+            .doc
+            .layers
+            .iter()
+            .filter_map(|l| match &l.kind {
+                LayerKind::Audio(a) => Some(a.path.as_str()),
+                LayerKind::Image(im) => im.video.as_ref().map(|v| v.path.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.audio_cache.retain(|p, _| used.contains(p.as_str()) || self.audio_busy.contains(p));
         self.committed = self.doc.clone();
         self.doc_rev += 1;
         self.undo.clear();
@@ -2733,6 +2793,89 @@ impl App {
         }
     }
 
+    /// DV_CANCEL_CHECK=1: each kind of drag begun, moved and given up on the
+    /// open project; prints whether it changed the document and whether
+    /// giving it up brought everything back, without an undo step.
+    fn cancel_check(&mut self) {
+        let none = Modifiers::default();
+        let look = |a: &App| {
+            let spaces = serde_json::to_string(&(&a.doc.spaces, &a.doc.cameras)).unwrap_or_default();
+            (a.trace_key(), a.doc.layers.len(), spaces, a.doc.export_frame.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits)))
+        };
+        let at = self.canvas_rect.min + vec2(330.0, 330.0);
+        let w = self.xf().s2w(at);
+        // something to work on: a pen stroke, a line, a text
+        self.set_tool(Tool::Pen);
+        self.pointer_down(at, 1.0, none, false);
+        self.pointer_move(at + vec2(80.0, 10.0), 1.0, none);
+        self.pointer_up(at + vec2(160.0, 0.0), none);
+        self.commit_if_idle(false);
+        let pen = self.sel;
+        let line = ShapeLayer { kind: ShapeKind::Line, a: w, b: w + vec2(200.0, 90.0), color: ACCENT, width: 6.0, fill: None, rotation: 0.0 };
+        let line = self.doc.insert("line".into(), LayerKind::Shape(line), None);
+        let text = self.new_text_layer(w, "cancel check".into());
+        self.mark();
+        self.commit_if_idle(false);
+        let photo = self.doc.layers.iter().find(|l| matches!(l.kind, LayerKind::Image(_))).map(|l| l.id);
+        type Set = Box<dyn Fn(&mut App)>;
+        let tool = |t: Tool, sel: Option<LayerId>| -> Set {
+            Box::new(move |a: &mut App| {
+                a.set_tool(t);
+                a.select_only(sel);
+            })
+        };
+        let space = |f: fn(&mut App)| -> Set {
+            Box::new(move |a: &mut App| {
+                a.set_tool(Tool::Space);
+                a.space_sel = a.doc.spaces.first().map(|s| s.id);
+                f(a);
+            })
+        };
+        let started = |d: fn() -> Drag, sel: Option<LayerId>| -> Set {
+            Box::new(move |a: &mut App| {
+                a.set_tool(Tool::Select);
+                a.select_only(sel);
+                a.drag = Some(match d() {
+                    Drag::ShapePt { which, .. } => Drag::ShapePt { id: sel.unwrap_or(0), which },
+                    _ => Drag::TextWrap { id: sel.unwrap_or(0) },
+                });
+            })
+        };
+        let all: Vec<(&str, Set)> = vec![
+            ("new rectangle", tool(Tool::Rect, None)),
+            ("pen stroke, new layer", tool(Tool::Pen, photo)),
+            ("brush stroke, new layer", tool(Tool::Brush, None)),
+            ("pen eraser", tool(Tool::Eraser, pen)),
+            ("move", tool(Tool::Select, photo)),
+            ("export frame", tool(Tool::Frame, None)),
+            ("line end", started(|| Drag::ShapePt { id: 0, which: 1 }, Some(line))),
+            ("text width", started(|| Drag::TextWrap { id: 0 }, Some(text))),
+            ("space mask", space(|a| a.space_mask_draw = true)),
+            ("space reference", space(|a| a.space_ref_draw = true)),
+            ("space tape", space(|a| a.space_tape_draw = true)),
+            ("wall", space(|a| a.wall_new = true)),
+            ("wall from its base", space(|a| a.wall_base_new = true)),
+        ];
+        for (name, set) in all {
+            self.commit_if_idle(false);
+            let (before, steps) = (look(self), self.undo.len());
+            set(self);
+            if self.drag.is_none() {
+                self.pointer_down(at, 1.0, none, false);
+            }
+            let kind = self.drag.is_some();
+            for k in 1..4 {
+                self.pointer_move(at + vec2(40.0, 25.0) * k as f32, 1.0, none);
+            }
+            let moved = look(self) != before;
+            self.cancel_drag();
+            self.commit_if_idle(false);
+            let back = look(self) == before && self.undo.len() == steps;
+            eprintln!("cancel: {name}: drag {kind}, changed {moved}, back {back}");
+        }
+        eprintln!("cancel: done");
+    }
+
     /// Waits for the work under way (on one lane, or all) and takes it in:
     /// before the app closes, and for the scenes set up at start.
     fn finish_work(&mut self, lane: Option<Lane>) {
@@ -2747,6 +2890,24 @@ impl App {
         }
     }
 
+    /// The document is in the user's hands (a drag, a name or text being
+    /// typed, a question on screen): what workers made waits.
+    fn in_hand(&self, ctx: &egui::Context) -> bool {
+        self.drag.is_some()
+            || self.tl_drag.is_some()
+            || self.layer_drag.is_some()
+            || self.group_drag.is_some()
+            || self.light_drag.is_some()
+            || self.nav3d.is_some()
+            || self.modal3d.is_some()
+            || self.grs2d.is_some()
+            || self.editing.is_some()
+            || self.renaming.is_some()
+            || self.pending.is_some()
+            || !self.rec_found.is_empty()
+            || ctx.input(|i| i.pointer.any_down())
+    }
+
     /// Files into the document: read on a worker, then placed side by side
     /// from `at` on, in one step.
     fn import_paths(&mut self, paths: Vec<PathBuf>, at: Pos2) {
@@ -2755,6 +2916,8 @@ impl App {
             self.request(Pending::Open(Some(p.clone())));
             return;
         }
+        // (a text left open would keep them waiting)
+        self.finish_text_edit();
         self.status = crate::i18n::tr("불러오는 중…").into();
         self.work.run(Lane::Import, move || {
             let got: Vec<_> = paths.into_iter().map(crate::io::import_file).collect();
@@ -3433,7 +3596,7 @@ impl App {
         let map = self.mask_space(mid);
         let Some(l) = self.doc.get(mid) else { return };
         let LayerKind::Raster(r) = &l.kind else { return };
-        let to = crate::pick::Target { mask: mid, res: l.mask_res, pose: l.mask_pose, map, base: r.clone() };
+        let to = crate::pick::Target { mask: mid, res: l.mask_res, pose: l.mask_pose, anchor: l.mask_anchor.map(|a| a.0), map, base: r.clone() };
         self.status = crate::i18n::tr(busy).into();
         self.work.run(Lane::Pick, move || Self::write_patch(to, Arc::new(work()), said));
     }
@@ -3506,7 +3669,7 @@ impl App {
         }
         // a photo mask is searched on its photo's own pixels
         let cell = self.mask_space(mid).map_or(1.0, |m| m.s);
-        let now = self.doc_rev;
+        let now = self.trace_key();
         let fits = |m: LayerId, rev: u64, c: f32| m == mid && rev == now && (c - cell).abs() <= cell * 1e-6;
         // made ahead round the pointer, or about to be
         if self.scissor_rx.as_ref().is_some_and(|a| fits(a.mid, a.rev, a.cell) && a.reg.shrink(SCISSOR_MARGIN * cell).contains(at)) {
@@ -3546,7 +3709,7 @@ impl App {
         };
         let fresh = self.doc.get(mid).is_some_and(|l| l.mask_res == 1.0 && matches!(&l.kind, LayerKind::Raster(r) if r.tiles.is_empty()));
         let cell = if fresh { photo() } else { self.mask_space(mid).map(|m| m.s) }.unwrap_or(1.0);
-        let rev = self.doc_rev;
+        let rev = self.trace_key();
         // the next one starts well before the pointer leaves the one in use
         let near = |m: &crate::segment::EdgeMap| (m.cell - cell).abs() <= cell * 1e-6 && m.holds(w, SCISSOR_MARGIN * 1.5);
         let wire = self.scissor.as_ref().filter(|sc| sc.mid == mid).and_then(|sc| sc.wire.as_ref()).is_some_and(|wr| near(&wr.map));
@@ -3683,6 +3846,41 @@ impl App {
         let mut d = self.doc.clone();
         d.layers.retain(|l| (l.id != owner || keep_owner) && l.mask_of.is_none());
         Some(d)
+    }
+
+    /// What the selection tools' picture (`trace_doc`) shows now: an edge map
+    /// made from another one is not used. Not `doc_rev`, which only counts
+    /// finished steps: the playhead, a video's frame and a dial being turned
+    /// change the picture too.
+    fn trace_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (mut timed, mut placed) = (false, false);
+        for l in self.doc.layers.iter().filter(|l| l.mask_of.is_none()) {
+            (l.id, self.doc.shows(l), self.doc.alive(l), l.opacity.to_bits(), l.group).hash(&mut h);
+            canvas::content_key(l).hash(&mut h);
+            match &l.kind {
+                LayerKind::Text(t) => (t.blend as u8).hash(&mut h),
+                LayerKind::Raster(r) => {
+                    (r.blend as u8).hash(&mut h);
+                    timed |= !r.recs.is_empty();
+                }
+                LayerKind::Vector(v) => timed |= v.strokes.iter().any(|s| s.rec.is_some()),
+                LayerKind::Fx(fx) => timed |= fx.moving,
+                _ => {}
+            }
+            if let Some(p) = &l.place {
+                placed = true;
+                serde_json::to_string(p).unwrap_or_default().hash(&mut h);
+            }
+        }
+        if placed {
+            serde_json::to_string(&self.doc.spaces).unwrap_or_default().hash(&mut h);
+        }
+        if timed {
+            (self.doc.timeline.on, self.doc.timeline.time.to_bits()).hash(&mut h);
+        }
+        h.finish()
     }
 
     /// The flat photo the selection tools see at `w` (topmost, visible, not in
@@ -6127,84 +6325,56 @@ impl App {
 
     // ------------------------------------------------------------ pointer
 
+    /// Gives up the drag under way: the document is again what it was when the
+    /// drag began (`pointer_down` takes everything before it as a step of its
+    /// own), whatever kind it is.
     fn cancel_drag(&mut self) {
         if let Some(t) = self.restore_tool.take() {
             self.tool = t;
         }
-        match self.drag.take() {
-            Some(Drag::Raster { id, stroke: Some(st), .. }) => {
-                if let Some(LayerKind::Raster(r)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
-                    st.cancel(r);
-                }
-            }
-            Some(Drag::Move { id, orig, .. }) => {
-                if let Some(i) = self.doc.index_of(id) {
-                    self.doc.layers[i] = orig;
-                }
-            }
-            Some(Drag::ScaleImage { id, orig, .. } | Drag::Rotate { id, orig } | Drag::Crop { id, orig, .. }) => {
-                if let Some(LayerKind::Image(im)) = self.doc.get_mut(id).map(|l| &mut l.kind) {
-                    *im = orig;
-                }
-            }
-            Some(Drag::MoveMany { origs, .. } | Drag::Group { origs, .. }) => {
-                for (o, _) in origs {
-                    if let Some(i) = self.doc.index_of(o.id) {
-                        self.doc.layers[i] = o;
-                    }
-                }
-            }
-            Some(Drag::Cam { id, orig, .. }) => {
-                if let Some(c) = self.doc.cameras.iter_mut().find(|c| c.id == id) {
-                    c.rect = orig;
-                }
-            }
-            // (a zero-size original: it was being drawn new)
-            Some(Drag::Frame { orig, .. }) => self.doc.export_frame = (orig.width() > 0.0 || orig.height() > 0.0).then_some(orig),
-            Some(Drag::SpaceFrame { id, orig, .. }) => {
-                if orig.width() > 0.0 || orig.height() > 0.0 {
-                    if let Some(s) = self.doc.spaces.iter_mut().find(|s| s.id == id) {
-                        s.frame = orig;
-                    }
-                } else {
-                    self.doc.spaces.retain(|s| s.id != id);
-                    self.space_sel = self.doc.spaces.last().map(|s| s.id);
-                }
-            }
-            Some(Drag::SpaceLine { id, idx, orig, .. }) => {
-                if let Some(s) = self.doc.spaces.iter_mut().find(|s| s.id == id) {
-                    if orig.a == orig.b {
-                        if idx < s.lines.len() {
-                            s.lines.remove(idx);
-                        }
-                        self.space_line = None;
-                    } else if let Some(l) = s.lines.get_mut(idx) {
-                        *l = orig;
-                    }
-                }
-            }
-            // a shape being drawn goes; one drawn for a mask (its rectangle, a
-            // GrabCut box) leaves the mask selected and nothing waiting to be
-            // written into it
-            Some(Drag::NewShape { id, .. }) => {
-                if let Some(i) = self.doc.index_of(id) {
-                    self.doc.layers.remove(i);
-                }
-                let mask = self.mask_rect.take().map(|m| m.0);
-                self.mask_cut = false;
-                if self.sel == Some(id) || mask.is_some() {
-                    self.sel = mask.filter(|m| self.doc.get(*m).is_some());
-                }
-                self.mark();
-            }
-            _ => {}
-        }
-        // whatever was cancelled, no "write into this mask on release" survives it
-        self.mask_rect = None;
+        self.rec_clock = None;
+        self.rec_pts.clear();
+        self.rec_times.clear();
+        // a rectangle or GrabCut box being drawn for a mask: the mask stays
+        // selected, and nothing waits to be written into it
+        let mask = self.mask_rect.take().map(|m| m.0);
         self.mask_cut = false;
+        if !self.drag.take().is_some_and(|d| d.edits()) {
+            return;
+        }
+        self.fresh_paint = None;
+        let mut doc = self.committed.clone();
+        keep_navigation(&mut doc, &self.doc);
+        // videos keep the frame they show
+        for l in &mut doc.layers {
+            if let (LayerKind::Image(im), Some(LayerKind::Image(cur))) = (&mut l.kind, self.doc.get(l.id).map(|c| &c.kind)) {
+                if im.video.is_some() && im.video.as_ref().map(|v| &v.path) == cur.video.as_ref().map(|v| &v.path) {
+                    im.src = cur.src.clone();
+                }
+            }
+        }
+        self.doc = doc;
+        self.changed = false;
+        if mask.is_some() {
+            self.sel = mask;
+        }
+        self.fix_sel();
+        // what was made by the drag is not picked any more
+        if self.space_sel.is_some_and(|id| !self.doc.spaces.iter().any(|s| s.id == id)) {
+            self.space_sel = self.doc.spaces.last().map(|s| s.id);
+        }
+        if self.wall_sel.is_some_and(|id| !self.doc.spaces.iter().any(|s| s.walls.iter().any(|w| w.id == id))) {
+            self.wall_sel = None;
+        }
+        if self.space_line.is_some_and(|i| self.space_idx().is_none_or(|k| i >= self.doc.spaces[k].lines.len())) {
+            self.space_line = None;
+        }
     }
 
     fn pointer_down(&mut self, sp: Pos2, pressure: f32, mods: Modifiers, space: bool) {
+        // a change still settling (a dial just turned) is a step before this
+        // drag, not part of it: giving the drag up goes back to here
+        self.commit_if_idle(false);
         self.stroke_fed = self.now;
         let xf = self.xf();
         let w = xf.s2w(sp);
@@ -11634,7 +11804,7 @@ impl App {
             }
         }
         // the scissors' edge map, ahead of the pointer
-        if let (Some(mid), Some(p)) = (self.scissor_target(), ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p))) {
+        if let (Some(mid), Some(p), None) = (self.scissor_target(), ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)), self.tl_play) {
             self.scissor_ahead(&ctx, mid, xf.s2w(p));
         }
         // scissors outline in progress
@@ -14020,14 +14190,8 @@ impl eframe::App for App {
         }
         // what workers made comes in between two steps of the user's own:
         // never in the middle of a drag or behind a question
-        let hold = self.drag.is_some()
-            || self.tl_drag.is_some()
-            || self.modal3d.is_some()
-            || self.grs2d.is_some()
-            || self.pending.is_some()
-            || !self.rec_found.is_empty()
-            || ctx.input(|i| i.pointer.any_down());
-        while let Some(done) = self.work.next(hold) {
+        // (asked again for each: taking one in can open a question)
+        while let Some(done) = self.work.next(self.in_hand(&ctx)) {
             done(self);
         }
         // a save question or the recovery dialog is up: the document behind
@@ -14125,6 +14289,11 @@ impl eframe::App for App {
         let typing = ctx.text_edit_focused() || down || settling;
         self.commit_if_idle(typing);
         self.tex.gc();
+        // a result that had to wait for a question answered in this frame: no
+        // further input may come to draw the next one
+        if self.work.has_ready() && !self.in_hand(&ctx) {
+            ctx.request_repaint();
+        }
 
         let name = self.path.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or(crate::i18n::tr("제목 없음"));
         let title = format!("{}{} — Drifting VOID", if self.modified { "● " } else { "" }, name);
@@ -14160,6 +14329,12 @@ impl eframe::App for App {
             crate::glass_gpu::backdrop(&ctx, rs);
         }
         self.late_work(&ctx, ui_t0);
+        if self.frames <= 40 && std::env::var_os("DV_CANCEL_CHECK").is_some() {
+            ctx.request_repaint();
+            if self.frames == 40 {
+                self.cancel_check();
+            }
+        }
     }
 }
 
